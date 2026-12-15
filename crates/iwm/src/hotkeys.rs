@@ -154,8 +154,15 @@ pub fn run_with_snapshot_timing(enabled: bool) -> Result<(), HotkeyTapError> {
     let tap = install(sender)?;
     macos_desktop::watch_termination_signals();
     let worker = std::thread::spawn(move || {
-        let mut manager = Manager::default();
-        manager.log_snapshot_timing = enabled;
+        #[expect(
+            clippy::field_reassign_with_default,
+            reason = "the other fields are private to the manager"
+        )]
+        let mut manager = {
+            let mut manager = Manager::default();
+            manager.log_snapshot_timing = enabled;
+            manager
+        };
         let report = |manager: &Manager, what: &str, result: Result<(), WindowError>| {
             if let Err(error) = result {
                 eprintln!("iwm {what}: {error}");
@@ -164,6 +171,8 @@ pub fn run_with_snapshot_timing(enabled: bool) -> Result<(), HotkeyTapError> {
                 eprintln!("iwm {what} {}", manager.status());
             }
         };
+        let mut secure_input = None;
+        report_secure_input(&mut secure_input);
         let started = manager.start();
         report(&manager, "start", started);
         process_events(
@@ -174,6 +183,7 @@ pub fn run_with_snapshot_timing(enabled: bool) -> Result<(), HotkeyTapError> {
             },
             |command| {
                 let Some(command) = command else {
+                    report_secure_input(&mut secure_input);
                     let before = manager.status();
                     let result = manager.tick();
                     if result.is_err() || (enabled && before != manager.status()) {
@@ -201,6 +211,24 @@ pub fn run_with_snapshot_timing(enabled: bool) -> Result<(), HotkeyTapError> {
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     Ok(())
+}
+
+/// Say on stderr when secure keyboard entry starts or stops, because the tap
+/// receives no key presses meanwhile (Apple TN2150). `known` is the last holder reported.
+#[cfg(target_os = "macos")]
+fn report_secure_input(known: &mut Option<i32>) {
+    let holder = macos_desktop::secure_input_pid();
+    if std::mem::replace(known, holder) == holder {
+        return;
+    }
+    match holder {
+        Some(pid) => eprintln!(
+            "iwm: warning: process {pid} turned on secure keyboard entry. macOS hides key \
+             presses from iwm until it turns that off. A focused password field does \
+             this, and so does Terminal > Secure Keyboard Entry."
+        ),
+        None => eprintln!("iwm: secure keyboard entry is off, shortcuts work again"),
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]

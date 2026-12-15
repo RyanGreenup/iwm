@@ -1,5 +1,4 @@
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use objc2::rc::{Retained, autoreleasepool};
@@ -12,8 +11,8 @@ use objc2_core_foundation::CFRetained;
 use thiserror::Error;
 
 use crate::{
-    Application, FocusPulse, Snapshot, Window, WindowAction, WindowId, WindowInterface, accessibility,
-    pulse, quartz_windows,
+    Application, FocusPulse, QuartzWindow, Snapshot, Window, WindowAction, WindowId,
+    WindowInterface, accessibility, pulse, quartz_windows,
 };
 
 #[derive(Debug, Error)]
@@ -52,17 +51,49 @@ impl From<AXError> for WindowError {
     }
 }
 
-struct Defer<F: FnMut()>(F);
+/// An application that owns a normal window. A scan reads this once, because each
+/// read from `NSRunningApplication` costs a request to Launch Services.
+#[derive(Clone)]
+struct Owner {
+    app: Retained<NSRunningApplication>,
+    element: CFRetained<AXUIElement>,
+    info: Application,
+}
 
-impl<F: FnMut()> Drop for Defer<F> {
-    fn drop(&mut self) {
-        (self.0)();
+impl Owner {
+    /// `None` for a process that is not an application or that cannot own windows.
+    fn read(pid: i32) -> Option<Self> {
+        let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
+        let policy = app.activationPolicy();
+        if policy == NSApplicationActivationPolicy::Prohibited || app.isTerminated() {
+            return None;
+        }
+        let info = Application {
+            pid,
+            name: app.localizedName().map(|s| s.to_string()),
+            bundle_id: app.bundleIdentifier().map(|s| s.to_string()),
+            bundle_path: app.bundleURL().and_then(|s| s.to_file_path()),
+            executable_path: app.executableURL().and_then(|s| s.to_file_path()),
+            launched_at_unix_seconds: app.launchDate().map(|d| d.timeIntervalSince1970()),
+            architecture: app.executableArchitecture(),
+            activation_policy: policy.0,
+            active: app.isActive(),
+            hidden: app.isHidden(),
+            finished_launching: app.isFinishedLaunching(),
+            owns_menu_bar: app.ownsMenuBar(),
+        };
+        Some(Self {
+            app,
+            element: accessibility::application(pid),
+            info,
+        })
     }
 }
 
 #[derive(Clone)]
 struct Tracked {
     id: WindowId,
+    pid: i32,
     app: Retained<NSRunningApplication>,
     owner: CFRetained<AXUIElement>,
     element: CFRetained<AXUIElement>,
@@ -170,19 +201,53 @@ fn confirm(
 #[derive(Default)]
 pub struct Desktop {
     tracked: Vec<Tracked>,
-    /// What the last scan read about each application. Most of it never changes.
-    applications: Vec<Known>,
+    owners: Vec<Owner>,
+    /// Processes that are not applications with windows, each with its count of
+    /// normal windows. A new count can mean a new activation policy.
+    ignored: Vec<(i32, usize)>,
 }
-
-/// A running application, its process and what a scan read. `None` if it cannot own windows.
-type Known = (Retained<NSRunningApplication>, i32, Option<Application>);
 
 impl std::fmt::Debug for Desktop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Desktop")
             .field("windows", &self.tracked.len())
+            .field("owners", &self.owners.len())
+            .field("ignored", &self.ignored)
             .finish()
     }
+}
+
+/// Read a window. With an `earlier` observation, read only what can change.
+fn observe(
+    earlier: Option<&Window>,
+    element: &AXUIElement,
+    id: WindowId,
+    pid: i32,
+    focused: Option<bool>,
+    app_focused: Option<bool>,
+) -> Result<Window, AXError> {
+    if let Some(earlier) = earlier
+        && let Some(window) = accessibility::refresh(element, earlier)?
+    {
+        return Ok(Window {
+            focused,
+            app_focused,
+            ..window
+        });
+    }
+    accessibility::window(element, id, pid, focused, app_focused)
+}
+
+/// The owner of each normal window, sorted. Only such a process can have an AX
+/// window, and a helper process without one can block an AX read until it times out.
+fn window_owners(records: &[QuartzWindow]) -> Vec<i32> {
+    let mut pids: Vec<_> = records
+        .iter()
+        .filter(|w| w.layer == 0 && w.pid > 0 && w.pid.cast_unsigned() != std::process::id())
+        .map(|w| w.pid)
+        .collect();
+    pids.sort_unstable();
+    pids
 }
 
 fn require_accessibility() -> Result<(), WindowError> {
@@ -216,87 +281,79 @@ impl Desktop {
         })
     }
 
+    /// The application behind `process`, a PID and its count of normal windows,
+    /// from the last scan if possible.
+    fn owner(&self, process: (i32, usize)) -> Option<Owner> {
+        if self.ignored.contains(&process) {
+            return None;
+        }
+        let known = self.owners.iter().find(|owner| owner.info.pid == process.0);
+        known.cloned().or_else(|| Owner::read(process.0))
+    }
+
     fn scan(&mut self, quartz_only: bool) -> Result<Snapshot, WindowError> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let records = quartz_windows(false).ok_or(WindowError::NoDesktop)?;
+        let pids = window_owners(&records);
+        let frontmost = NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .map(|app| app.processIdentifier());
         let mut result = Snapshot {
             quartz_only,
             ..Snapshot::default()
         };
         let mut tracked = Vec::with_capacity(self.tracked.len());
-        let mut applications = Vec::with_capacity(self.applications.len());
-        let started = Instant::now();
-        let records = if quartz_only {
-            None
-        } else {
-            quartz_windows(false)
-        };
-        let quartz_time = started.elapsed();
-        let mut ax_time = Duration::ZERO;
-        let mut slowest = (Duration::ZERO, 0);
-        let owns_window = |pid| {
-            records
-                .as_ref()
-                .is_none_or(|all| all.iter().any(|w| w.pid == pid && w.layer == 0))
-        };
-        for_each_application(&self.applications, &owns_window, |app, info| {
-            applications.push((app.clone(), app.processIdentifier(), info.clone()));
-            let Some(info) = info else {
-                return Ok(());
+        let mut owners = Vec::with_capacity(self.owners.len());
+        let mut ignored = Vec::with_capacity(self.ignored.len());
+        for group in pids.chunk_by(|a, b| a == b) {
+            let process = (group[0], group.len());
+            let pid = process.0;
+            let Some(mut owner) = self.owner(process) else {
+                ignored.push(process);
+                continue;
             };
-            let pid = info.pid;
-            let active = info.active;
-            let regular = info.activation_policy == NSApplicationActivationPolicy::Regular.0;
-            result.applications.push(info);
-            if quartz_only {
-                return Ok(());
-            }
-            // A helper process without windows can block an AX read until it times out.
-            if !regular && !owns_window(pid) && !self.tracked.iter().any(|old| &old.app == app) {
-                return Ok(());
-            }
-            let ax_started = Instant::now();
-            let _guard = Defer(|| {
-                let spent = ax_started.elapsed();
-                ax_time += spent;
-                slowest = slowest.max((spent, pid));
-            });
-            let owner = accessibility::application(pid);
-            let (windows, focus) = match accessibility::windows(&owner) {
-                Ok(pair) => pair,
-                Err(AXError::APIDisabled) => return Err(WindowError::AccessibilityDenied),
-                Err(_) => {
-                    // An unresponsive app is not evidence that its windows closed.
-                    for old in self.tracked.iter().filter(|old| &old.app == app) {
-                        result.unavailable.push(old.id);
-                        tracked.push(old.clone());
+            owner.info.active = frontmost == Some(pid);
+            let windows = if quartz_only {
+                Vec::new()
+            } else {
+                match accessibility::windows(&owner.element) {
+                    Ok(listed) => {
+                        owner.info.hidden = listed.hidden.unwrap_or(owner.info.hidden);
+                        let focused = listed.focused;
+                        listed
+                            .windows
+                            .into_iter()
+                            .map(|w| (focused.as_ref() == Some(&w), w))
+                            .collect()
                     }
-                    return Ok(());
+                    Err(AXError::APIDisabled) => return Err(WindowError::AccessibilityDenied),
+                    Err(_) => {
+                        // An unresponsive app is not evidence that its windows closed.
+                        for old in self.tracked.iter().filter(|old| old.pid == pid) {
+                            result.unavailable.push(old.id);
+                            tracked.push(old.clone());
+                        }
+                        Vec::new()
+                    }
                 }
             };
-            for element in windows {
+            for (app_focused, element) in windows {
                 let known = self
                     .tracked
                     .iter()
-                    .find(|old| &old.app == app && old.element == element);
+                    .find(|old| old.pid == pid && old.element == element);
                 let id = known.map_or_else(
                     || WindowId(NEXT_ID.fetch_add(1, Ordering::Relaxed)),
                     |old| old.id,
                 );
-                let app_focused = focus.as_ref().map(|key| key == &element);
-                let focused = if active { app_focused } else { Some(false) };
-                let read = match known.and_then(|old| old.window.as_ref()) {
-                    Some(window) => accessibility::refresh(&element, window),
-                    None => Ok(None),
-                }
-                .and_then(|refreshed| match refreshed {
-                    Some(window) => Ok(Window {
-                        focused,
-                        app_focused,
-                        ..window
-                    }),
-                    None => accessibility::window(&element, id, pid, focused, app_focused),
-                });
-                let window = match read {
+                let app_focused = Some(app_focused);
+                let focused = if owner.info.active {
+                    app_focused
+                } else {
+                    Some(false)
+                };
+                let earlier = known.and_then(|old| old.window.as_ref());
+                let window = match observe(earlier, &element, id, pid, focused, app_focused) {
                     Ok(window) => {
                         result.windows.push(window.clone());
                         Some(window)
@@ -310,16 +367,19 @@ impl Desktop {
                 };
                 tracked.push(Tracked {
                     id,
-                    app: app.clone(),
-                    owner: owner.clone(),
+                    pid,
+                    app: owner.app.clone(),
+                    owner: owner.element.clone(),
                     element,
                     window,
                 });
             }
-            Ok(())
-        })?;
+            result.applications.push(owner.info.clone());
+            owners.push(owner);
+        }
+        self.owners = owners;
+        self.ignored = ignored;
         if quartz_only {
-            let records = quartz_windows(false).ok_or(WindowError::NoDesktop)?;
             result.windows = records
                 .into_iter()
                 .filter(|record| record.pid > 0 && record.pid.cast_unsigned() != std::process::id())
@@ -329,19 +389,8 @@ impl Desktop {
                 .collect();
             return Ok(result);
         }
-        if let Some(records) = records {
-            result.attach_quartz(records);
-        }
-        if std::env::var_os("IWM_TRACE").is_some() {
-            eprintln!(
-                "TRACE scan total={:?} quartz={quartz_time:?} ax={ax_time:?} slowest_pid={} {:?}",
-                started.elapsed(),
-                slowest.1,
-                slowest.0
-            );
-        }
+        result.attach_quartz(records);
         self.tracked = tracked;
-        self.applications = applications;
         Ok(result)
     }
 
@@ -505,116 +554,7 @@ impl Desktop {
     }
 }
 
-// Stream thread-safe AppKit reads to the AX thread in NSWorkspace order.
-// Each worker sends one result per slot, including skipped applications.
-fn for_each_application(
-    known: &[Known],
-    owns_window: &(impl Fn(i32) -> bool + Sync),
-    mut visit: impl FnMut(
-        &Retained<NSRunningApplication>,
-        Option<Application>,
-    ) -> Result<(), WindowError>,
-) -> Result<(), WindowError> {
-    const WORKERS: usize = 4;
-    let apps = NSWorkspace::sharedWorkspace()
-        .runningApplications()
-        .to_vec();
-    if std::env::var_os("IWM_TRACE").is_some() {
-        let time = |what: &str, f: &dyn Fn()| {
-            let t = Instant::now();
-            f();
-            eprint!(" {what}={:?}", t.elapsed());
-        };
-        eprint!("TRACE apps n={} known={}", apps.len(), known.len());
-        time("list_again", &|| { let _ = NSWorkspace::sharedWorkspace().runningApplications().to_vec(); });
-        time("pid", &|| for app in &apps { let _ = app.processIdentifier(); });
-        time("lookup", &|| for app in &apps { let pid = app.processIdentifier(); let _ = known.iter().find(|(old, id, _)| *id == pid && old == app); });
-        time("old_terminated", &|| for (old, _, _) in known { let _ = old.isTerminated(); });
-        time("old_active", &|| for (old, _, _) in known { let _ = old.isActive(); });
-        time("old_hidden", &|| for (old, _, _) in known { let _ = old.isHidden(); });
-        time("old_finished", &|| for (old, _, _) in known { let _ = old.isFinishedLaunching(); });
-        time("old_menubar", &|| for (old, _, _) in known { let _ = old.ownsMenuBar(); });
-        time("new_terminated", &|| for app in &apps { let _ = app.isTerminated(); });
-        time("new_active", &|| for app in &apps { let _ = app.isActive(); });
-        time("new_policy", &|| for app in &apps { let _ = app.activationPolicy(); });
-        time("new_hidden", &|| for app in &apps { let _ = app.isHidden(); });
-        eprintln!();
-    }
-    std::thread::scope(|scope| {
-        let mut streams = Vec::with_capacity(WORKERS);
-        for offset in 0..WORKERS.min(apps.len()) {
-            let batch = apps.iter().skip(offset).step_by(WORKERS);
-            let (tx, rx) = mpsc::sync_channel(4);
-            streams.push(rx);
-            scope.spawn(move || {
-                autoreleasepool(|_| {
-                    for app in batch {
-                        // AppKit keeps an object from an earlier scan up to date. The first
-                        // read from a new object costs a request to Launch Services.
-                        let pid = app.processIdentifier();
-                        let old = known.iter().find(|(old, id, _)| *id == pid && old == app);
-                        let app = old.map_or(app, |(old, _, _)| old);
-                        let info = Application::read(app, old.map(|(_, _, info)| info), owns_window);
-                        if tx.send((app, info)).is_err() {
-                            break;
-                        }
-                    }
-                });
-            });
-        }
-        for rx in streams.iter().cycle().take(apps.len()) {
-            let (app, info) = rx.recv().expect("application reader exited early");
-            visit(app, info)?;
-        }
-        Ok(())
-    })
-}
-
 impl Application {
-    /// Read the state that changes. Read the rest only if the last scan did not, in `known`.
-    /// An application that gained a normal window can have changed its activation policy.
-    fn read(
-        app: &Retained<NSRunningApplication>,
-        known: Option<&Option<Self>>,
-        owns_window: impl Fn(i32) -> bool,
-    ) -> Option<Self> {
-        let pid = app.processIdentifier();
-        if pid <= 0 || pid.cast_unsigned() == std::process::id() || app.isTerminated() {
-            return None;
-        }
-        let regular = NSApplicationActivationPolicy::Regular.0;
-        let fixed = match known {
-            Some(Some(info)) if info.activation_policy == regular || !owns_window(pid) => {
-                info.clone()
-            }
-            Some(None) if !owns_window(pid) => return None,
-            _ => {
-                let policy = app.activationPolicy();
-                if policy == NSApplicationActivationPolicy::Prohibited {
-                    return None;
-                }
-                Self {
-                    name: app.localizedName().map(|s| s.to_string()),
-                    bundle_id: app.bundleIdentifier().map(|s| s.to_string()),
-                    bundle_path: app.bundleURL().and_then(|s| s.to_file_path()),
-                    executable_path: app.executableURL().and_then(|s| s.to_file_path()),
-                    launched_at_unix_seconds: app.launchDate().map(|d| d.timeIntervalSince1970()),
-                    architecture: app.executableArchitecture(),
-                    activation_policy: policy.0,
-                    ..Self::default()
-                }
-            }
-        };
-        Some(Self {
-            pid,
-            active: app.isActive(),
-            hidden: app.isHidden(),
-            finished_launching: app.isFinishedLaunching(),
-            owns_menu_bar: app.ownsMenuBar(),
-            ..fixed
-        })
-    }
-
     /// Obtain the owner's icon on demand rather than decoding icons on every scan.
     pub fn icon_tiff(&self) -> Option<Vec<u8>> {
         let app = NSRunningApplication::runningApplicationWithProcessIdentifier(self.pid)?;

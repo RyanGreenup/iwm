@@ -426,10 +426,10 @@ impl Manager {
         }
 
         let cycle = self.cycle();
-        let changed = force || cycle != self.last_cycle || !changes.is_empty();
+        let refocus = force || cycle != self.last_cycle || !changes.is_empty();
         let target = focus
             .filter(|id| cycle.contains(id))
-            .or_else(|| changed.then(|| self.focus_candidate(&cycle)).flatten());
+            .or_else(|| refocus.then(|| self.focus_candidate(&cycle)).flatten());
         self.last_cycle = cycle;
         if let Some(id) = target
             && self.focused != Some(id)

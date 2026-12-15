@@ -86,6 +86,10 @@ impl serde::Serialize for WindowCapabilities {
     }
 }
 
+/// An application that owns a normal window.
+///
+/// Each snapshot reads `active` and `hidden`. A `Desktop` that takes several
+/// snapshots reads the other fields when it first sees the application.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 #[expect(
     clippy::struct_excessive_bools,

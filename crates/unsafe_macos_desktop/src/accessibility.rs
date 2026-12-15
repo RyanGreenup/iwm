@@ -114,17 +114,30 @@ pub(crate) fn application(pid: i32) -> Element {
     unsafe { AXUIElement::new_application(pid) }
 }
 
-pub(crate) fn windows(app: &AXUIElement) -> Result<(Vec<Element>, Option<Element>), AXError> {
-    let [list, focused] = read(
+pub(crate) struct ApplicationWindows {
+    pub(crate) windows: Vec<Element>,
+    pub(crate) focused: Option<Element>,
+    pub(crate) hidden: Option<bool>,
+}
+
+pub(crate) fn windows(app: &AXUIElement) -> Result<ApplicationWindows, AXError> {
+    let [list, focused, hidden] = read(
         app,
-        [ns_string!("AXWindows"), ns_string!("AXFocusedWindow")],
+        [
+            ns_string!("AXWindows"),
+            ns_string!("AXFocusedWindow"),
+            ns_string!("AXHidden"),
+        ],
     )?;
     let list = list.get::<CFArray>().ok_or(AXError::NoValue)?;
-    let windows = objects(list)
-        .iter()
-        .filter_map(|v| v.downcast().ok())
-        .collect();
-    Ok((windows, focused.0.and_then(|v| v.downcast().ok())))
+    Ok(ApplicationWindows {
+        windows: objects(list)
+            .iter()
+            .filter_map(|v| v.downcast().ok())
+            .collect(),
+        focused: focused.0.and_then(|v| v.downcast().ok()),
+        hidden: hidden.boolean(),
+    })
 }
 
 fn frame(position: &Value, size: &Value) -> Option<Rect> {

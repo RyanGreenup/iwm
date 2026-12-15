@@ -19,6 +19,8 @@ mod runloop;
 #[cfg(any(target_os = "macos", test))]
 mod screen;
 #[cfg(target_os = "macos")]
+mod secure_input;
+#[cfg(target_os = "macos")]
 mod signal;
 mod window;
 
@@ -36,6 +38,8 @@ pub use keycode_map::KeyCode;
 #[cfg(target_os = "macos")]
 pub use quartz::quartz_windows;
 pub use remap::validate_remaps;
+#[cfg(target_os = "macos")]
+pub use secure_input::secure_input_pid;
 #[cfg(target_os = "macos")]
 pub use signal::{termination_requested, watch_termination_signals};
 pub use window::{
