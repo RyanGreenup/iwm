@@ -3,7 +3,7 @@
 #[cfg(any(target_os = "macos", test))]
 use macos_desktop::HotkeyEvent;
 #[cfg(target_os = "macos")]
-use macos_desktop::{HotkeyTap, HotkeyTapError, KeyCode};
+use macos_desktop::{HotkeyTap, HotkeyTapError, KeyCode, WindowError};
 
 #[cfg(target_os = "macos")]
 use crate::{Manager, config::Config};
@@ -26,6 +26,49 @@ pub enum Command {
     MoveDown,
     MoveUp,
     MoveRight,
+    /// Focus the next window in the tiling order. Wraps around.
+    FocusNext,
+    FocusPrevious,
+    /// Exchange the focused window with the next tiled window.
+    SwapNext,
+    SwapPrevious,
+    /// Make the focused window the first tile. If it is the first tile, promote the second.
+    Zoom,
+    /// Give the first tile 5% more of the display.
+    GrowMaster,
+    ShrinkMaster,
+    /// Switch between the spiral and one full-size window at a time.
+    ToggleMonocle,
+    /// Tile the focused window or let it keep its own frame.
+    ToggleFloating,
+    /// Press the close button of the focused window.
+    Close,
+    /// Show only the windows with this tag, from 1 to 9.
+    View(u8),
+    /// Add this tag to the view or remove it.
+    ToggleView(u8),
+    ViewAll,
+    /// Return to the view before the last change.
+    ViewPrevious,
+    /// Give the focused window this tag only.
+    Tag(u8),
+    /// Add this tag to the focused window or remove it.
+    ToggleTag(u8),
+    TagAll,
+    /// Restore the hidden windows and stop iwm.
+    Quit,
+}
+
+impl Command {
+    /// The tag number of a tag command.
+    pub const fn tag(self) -> Option<u8> {
+        match self {
+            Self::View(tag) | Self::ToggleView(tag) | Self::Tag(tag) | Self::ToggleTag(tag) => {
+                Some(tag)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -89,7 +132,11 @@ pub fn run() -> Result<(), HotkeyTapError> {
     run_with_snapshot_timing(false)
 }
 
-/// Run the default hotkeys and optionally log each snapshot duration to stderr.
+/// Run the window manager and optionally log snapshot durations and state to stderr.
+///
+/// The manager tiles the windows in view, hides the others and then follows the
+/// shortcuts. A timer notices windows that open or close. SIGINT, SIGTERM, SIGHUP
+/// and the quit shortcut restore the hidden windows before the function returns.
 ///
 /// # Errors
 /// Returns an installation error if macOS cannot start the tap.
@@ -98,14 +145,57 @@ pub fn run() -> Result<(), HotkeyTapError> {
 /// Propagates a panic from the worker.
 #[cfg(target_os = "macos")]
 pub fn run_with_snapshot_timing(enabled: bool) -> Result<(), HotkeyTapError> {
+    use std::sync::mpsc::RecvTimeoutError;
+
+    use crate::Flow;
+
     let (sender, receiver) = std::sync::mpsc::channel();
+    let quit = sender.clone();
     let tap = install(sender)?;
+    macos_desktop::watch_termination_signals();
     let worker = std::thread::spawn(move || {
         let mut manager = Manager::default();
         manager.log_snapshot_timing = enabled;
-        process_events(receiver, |command| manager.execute(command));
+        let report = |manager: &Manager, what: &str, result: Result<(), WindowError>| {
+            if let Err(error) = result {
+                eprintln!("iwm {what}: {error}");
+            }
+            if enabled {
+                eprintln!("iwm {what} {}", manager.status());
+            }
+        };
+        let started = manager.start();
+        report(&manager, "start", started);
+        process_events(
+            |wait| match receiver.recv_timeout(wait) {
+                Ok(event) => Input::Event(event),
+                Err(RecvTimeoutError::Timeout) => Input::Idle,
+                Err(RecvTimeoutError::Disconnected) => Input::Closed,
+            },
+            |command| {
+                let Some(command) = command else {
+                    let before = manager.status();
+                    let result = manager.tick();
+                    if result.is_err() || (enabled && before != manager.status()) {
+                        report(&manager, "tick", result);
+                    }
+                    return Flow::Continue;
+                };
+                let result = manager.handle(command);
+                let flow = *result.as_ref().unwrap_or(&Flow::Continue);
+                report(&manager, &format!("{command:?}"), result.map(|_| ()));
+                flow
+            },
+        );
+        let released = manager.release();
+        report(&manager, "quit", released);
     });
-    tap.run_while(|| !worker.is_finished());
+    tap.run_while(|| !worker.is_finished() && !macos_desktop::termination_requested());
+    // The worker needs the main run loop for display queries until it has stopped.
+    let _ = quit.send(HotkeyEvent::Command(Command::Quit));
+    while !worker.is_finished() {
+        tap.run_once();
+    }
     drop(tap);
     worker
         .join()
@@ -114,22 +204,43 @@ pub fn run_with_snapshot_timing(enabled: bool) -> Result<(), HotkeyTapError> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn process_events<E: std::fmt::Display>(
-    events: impl IntoIterator<Item = HotkeyEvent<Command>>,
-    mut execute: impl FnMut(Command) -> Result<(), E>,
+enum Input {
+    Event(HotkeyEvent<Command>),
+    /// No event arrived within the wait.
+    Idle,
+    Closed,
+}
+
+/// Run each command to completion, so that an animation ends before the next snapshot.
+/// Call `handle(None)` when the desktop may have changed without a command:
+/// soon after each command, then once per second.
+#[cfg(any(target_os = "macos", test))]
+fn process_events(
+    mut next: impl FnMut(std::time::Duration) -> Input,
+    mut handle: impl FnMut(Option<Command>) -> crate::Flow,
 ) {
-    // Finish each animation before taking the next command's snapshot.
-    for event in events {
-        match event {
-            HotkeyEvent::Command(command) => {
-                if let Err(error) = execute(command) {
-                    eprintln!("{error}");
+    use std::time::Duration;
+
+    const SETTLE: Duration = Duration::from_millis(200);
+    const POLL: Duration = Duration::from_secs(1);
+    let mut wait = POLL;
+    loop {
+        match next(wait) {
+            Input::Event(HotkeyEvent::Command(command)) => {
+                if handle(Some(command)) == crate::Flow::Quit {
+                    break;
                 }
+                wait = SETTLE;
             }
-            HotkeyEvent::TapDisabled => {
+            Input::Event(HotkeyEvent::TapDisabled) => {
                 eprintln!("Keyboard tap disabled");
                 break;
             }
+            Input::Idle => {
+                handle(None);
+                wait = POLL;
+            }
+            Input::Closed => break,
         }
     }
 }
@@ -137,21 +248,65 @@ fn process_events<E: std::fmt::Display>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Flow;
+
+    fn replay(events: &[HotkeyEvent<Command>]) -> impl FnMut(std::time::Duration) -> Input + '_ {
+        let mut events = events.iter().copied();
+        move |_| events.next().map_or(Input::Idle, Input::Event)
+    }
 
     #[test]
-    fn worker_continues_after_an_error_but_stops_when_disabled() {
-        let events = [
-            HotkeyEvent::Command(Command::ResizeLeft),
-            HotkeyEvent::Command(Command::ResizeRight),
-            HotkeyEvent::TapDisabled,
-            HotkeyEvent::Command(Command::ResizeLeft),
+    fn worker_stops_at_quit_or_when_the_tap_is_disabled() {
+        let quit = [
+            HotkeyEvent::Command(Command::FocusNext),
+            HotkeyEvent::Command(Command::Quit),
+            HotkeyEvent::Command(Command::FocusPrevious),
         ];
-        let mut commands = Vec::new();
-        process_events(events, |command| {
-            commands.push(command);
-            Err("window closed")
-        });
-        assert_eq!(commands, [Command::ResizeLeft, Command::ResizeRight]);
+        let disabled = [
+            HotkeyEvent::Command(Command::ResizeLeft),
+            HotkeyEvent::TapDisabled,
+            HotkeyEvent::Command(Command::ResizeRight),
+        ];
+        for (events, expected) in [
+            (&quit[..], vec![Command::FocusNext, Command::Quit]),
+            (&disabled[..], vec![Command::ResizeLeft]),
+        ] {
+            let mut commands = Vec::new();
+            process_events(replay(events), |command| {
+                commands.extend(command);
+                if command == Some(Command::Quit) {
+                    Flow::Quit
+                } else {
+                    Flow::Continue
+                }
+            });
+            assert_eq!(commands, expected);
+        }
+    }
+
+    #[test]
+    fn worker_checks_the_desktop_soon_after_a_command_and_then_every_second() {
+        let mut inputs = vec![
+            Input::Closed,
+            Input::Idle,
+            Input::Idle,
+            Input::Event(HotkeyEvent::Command(Command::Zoom)),
+            Input::Idle,
+        ];
+        let mut waits = Vec::new();
+        let mut handled = Vec::new();
+        process_events(
+            |wait| {
+                waits.push(wait.as_millis());
+                inputs.pop().unwrap()
+            },
+            |command| {
+                handled.push(command);
+                Flow::Continue
+            },
+        );
+        assert_eq!(waits, [1000, 1000, 200, 1000, 1000]);
+        assert_eq!(handled, [None, Some(Command::Zoom), None, None]);
     }
 
     #[test]
@@ -169,9 +324,9 @@ mod tests {
             HotkeyEvent::TapDisabled,
         ];
         let mut frames = Vec::new();
-        process_events(events, |command| {
-            animation.animate(|_, progress| frames.push((command, progress)));
-            Ok::<_, std::convert::Infallible>(())
+        process_events(replay(&events), |command| {
+            animation.animate(|_, progress| frames.push((command.unwrap(), progress)));
+            Flow::Continue
         });
         assert_eq!(
             frames,

@@ -11,7 +11,7 @@ use macos_desktop::{Desktop, FocusPulse, WindowError};
 
 use crate::animation::{Animation, Easing};
 use crate::hotkeys::Command;
-use crate::{FocusKind, Window, WindowState};
+use crate::{FocusKind, Tags, Window, WindowState};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct WorkspaceId(pub String);
@@ -20,6 +20,8 @@ pub struct WorkspaceId(pub String);
 pub enum Layout {
     #[default]
     Fibonacci,
+    /// Every tiled window fills the usable area. The focused window is in front.
+    Monocle,
 }
 
 #[derive(Debug)]
@@ -27,6 +29,9 @@ pub struct Workspace {
     pub id: WorkspaceId,
     pub layout: Layout,
     pub master_ratio: f64,
+    /// Windows that share a tag with the view are shown. The others are minimized.
+    pub view: Tags,
+    pub previous_view: Tags,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -36,8 +41,12 @@ pub(crate) enum Motion {
     LargeResize,
 }
 
-/// Plan the unconstrained destination. Only the live manager animates the change.
-pub(crate) fn plan(command: Command, frame: macos_desktop::Rect) -> (macos_desktop::Rect, Motion) {
+/// Plan the unconstrained destination of a move or resize. Other commands have none.
+/// Only the live manager animates the change.
+pub(crate) fn plan(
+    command: Command,
+    frame: macos_desktop::Rect,
+) -> Option<(macos_desktop::Rect, Motion)> {
     const FINE_STEP: f64 = 20.0;
     let large_step = |dimension: f64| (dimension * 0.25).max(2.0 * FINE_STEP);
     let resize = |delta: f64, motion| {
@@ -45,7 +54,7 @@ pub(crate) fn plan(command: Command, frame: macos_desktop::Rect) -> (macos_deskt
         (macos_desktop::Rect { width, ..frame }, motion)
     };
     let move_to = |x, y| (macos_desktop::Rect { x, y, ..frame }, Motion::Move);
-    match command {
+    Some(match command {
         Command::ResizeLeft => resize(-FINE_STEP, Motion::FineResize),
         Command::ResizeRight => resize(FINE_STEP, Motion::FineResize),
         Command::ResizeLeftLarge => resize(-large_step(frame.width), Motion::LargeResize),
@@ -54,7 +63,8 @@ pub(crate) fn plan(command: Command, frame: macos_desktop::Rect) -> (macos_deskt
         Command::MoveDown => move_to(frame.x, frame.y + large_step(frame.height)),
         Command::MoveUp => move_to(frame.x, frame.y - large_step(frame.height)),
         Command::MoveRight => move_to(frame.x + large_step(frame.width), frame.y),
-    }
+        _ => return None,
+    })
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -66,7 +76,7 @@ enum Change {
 
 #[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug)]
-struct Transition {
+pub(crate) struct Transition {
     id: WindowId,
     change: Change,
     animation: Option<Animation>,
@@ -112,7 +122,7 @@ impl Transition {
         (self.id, action)
     }
 
-    fn apply<E>(
+    pub(crate) fn apply<E>(
         self,
         mut perform: impl FnMut(WindowId, WindowAction) -> Result<(), E>,
     ) -> Result<(), E> {
@@ -143,15 +153,15 @@ impl Transition {
 /// One window's part of a layout change.
 #[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Placement {
-    id: WindowId,
-    from: macos_desktop::Rect,
-    to: macos_desktop::Rect,
+pub(crate) struct Placement {
+    pub(crate) id: WindowId,
+    pub(crate) from: macos_desktop::Rect,
+    pub(crate) to: macos_desktop::Rect,
 }
 
 /// Standard windows that are visible and accept both a position and a size.
 #[cfg(any(target_os = "macos", test))]
-fn tileable(window: &macos_desktop::Window) -> Option<macos_desktop::Rect> {
+pub(crate) fn tileable(window: &macos_desktop::Window) -> Option<macos_desktop::Rect> {
     let required =
         macos_desktop::WindowCapabilities::MOVE | macos_desktop::WindowCapabilities::RESIZE;
     // Quartz reports windows of hidden apps and other Spaces as off screen.
@@ -166,7 +176,7 @@ fn tileable(window: &macos_desktop::Window) -> Option<macos_desktop::Rect> {
 /// Animate all windows together. A window that rejects a write keeps its last
 /// frame while the others finish. Return the first rejection.
 #[cfg(any(target_os = "macos", test))]
-fn apply_placements<E>(
+pub(crate) fn apply_placements<E>(
     mut placements: Vec<Placement>,
     animation: Animation,
     mut perform: impl FnMut(WindowId, WindowAction) -> Result<(), E>,
@@ -225,13 +235,23 @@ pub struct Manager {
     /// Only windows that the most recent snapshot could read.
     pub windows: HashMap<WindowId, macos_desktop::Window>,
     pub window_state: HashMap<WindowId, WindowState>,
-    focus_history: Vec<WindowId>,
-    focused: Option<WindowId>,
+    pub(crate) focus_history: Vec<WindowId>,
+    pub(crate) focused: Option<WindowId>,
+    /// Tiling order. The first tileable window takes the first tile. New windows go first.
+    pub(crate) order: Vec<WindowId>,
+    /// The target of the last layout write to each window and the frame seen afterwards.
+    /// An app can refuse part of a target, for example below its minimum size.
+    pub(crate) settled: HashMap<WindowId, (macos_desktop::Rect, Option<macos_desktop::Rect>)>,
+    /// Windows that did not confirm a request to minimize or restore.
+    pub(crate) stubborn: Vec<WindowId>,
+    /// The windows shown when the last synchronization ended.
+    #[cfg(target_os = "macos")]
+    pub(crate) last_cycle: Vec<WindowId>,
     /// Print acquisition time to stderr, excluding manager updates and window actions.
     #[cfg(target_os = "macos")]
     pub log_snapshot_timing: bool,
     #[cfg(target_os = "macos")]
-    desktop: Desktop,
+    pub(crate) desktop: Desktop,
 }
 
 impl Default for Manager {
@@ -251,6 +271,8 @@ impl Manager {
                 id: workspace,
                 layout: Layout::Fibonacci,
                 master_ratio: 0.5,
+                view: Tags::FIRST,
+                previous_view: Tags::FIRST,
             },
             resize_animation: animation,
             move_animation: animation,
@@ -259,6 +281,11 @@ impl Manager {
             window_state: HashMap::new(),
             focus_history: Vec::new(),
             focused: None,
+            order: Vec::new(),
+            settled: HashMap::new(),
+            stubborn: Vec::new(),
+            #[cfg(target_os = "macos")]
+            last_cycle: Vec::new(),
             #[cfg(target_os = "macos")]
             log_snapshot_timing: false,
             #[cfg(target_os = "macos")]
@@ -371,25 +398,14 @@ impl Manager {
         })
     }
 
-    /// Group tileable windows by the usable area of their display, most recent focus first.
+    /// Group the tiled windows by the usable area of their display, in tiling order.
     #[cfg(any(target_os = "macos", test))]
-    fn placements<E>(
+    pub(crate) fn placements<E>(
         &self,
         mut usable: impl FnMut(macos_desktop::Rect) -> Result<macos_desktop::Rect, E>,
     ) -> Result<Vec<Placement>, E> {
-        // IDs increase in snapshot order, which keeps repeated layouts stable.
-        let mut rest: Vec<_> = self
-            .windows
-            .keys()
-            .filter(|id| !self.focus_history.contains(id))
-            .copied()
-            .collect();
-        rest.sort_unstable_by_key(|id| id.0);
         let mut displays: Vec<(macos_desktop::Rect, Vec<_>)> = Vec::new();
-        for id in self.focus_history.iter().copied().chain(rest) {
-            let Some(from) = self.windows.get(&id).and_then(tileable) else {
-                continue;
-            };
+        for (id, from) in self.tiled() {
             let area = usable(from)?;
             match displays.iter_mut().find(|(known, _)| *known == area) {
                 Some((_, group)) => group.push((id, from)),
@@ -402,6 +418,7 @@ impl Manager {
             .flat_map(|(area, group)| {
                 let tiles = match self.active_workspace.layout {
                     Layout::Fibonacci => crate::layout::fibonacci(area, group.len(), ratio),
+                    Layout::Monocle => vec![area; group.len()],
                 };
                 group
                     .into_iter()
@@ -440,10 +457,10 @@ impl Manager {
     }
 
     #[cfg(any(target_os = "macos", test))]
-    fn action_for(&self, command: Command) -> Option<Transition> {
+    pub(crate) fn action_for(&self, command: Command) -> Option<Transition> {
         let window = self.focused()?.observed;
         let frame = window.frame?;
-        let (target, motion) = plan(command, frame);
+        let (target, motion) = plan(command, frame)?;
         match motion {
             Motion::Move => Transition::move_to(window, target.x, target.y, self.move_animation),
             Motion::FineResize | Motion::LargeResize => Some(Transition {
@@ -465,12 +482,18 @@ impl Manager {
         self.applications
             .extend(snapshot.applications.into_iter().map(|app| (app.pid, app)));
         let mut focused = None;
+        let first = self.window_state.is_empty();
+        let mut new = Vec::new();
         for window in &snapshot.windows {
             let id = window.id;
-            let state = self
-                .window_state
-                .entry(id)
-                .or_insert_with(|| WindowState::new(self.active_workspace.id.clone(), now));
+            let state = self.window_state.entry(id).or_insert_with(|| {
+                new.push(id);
+                WindowState::new(
+                    self.active_workspace.id.clone(),
+                    self.active_workspace.view,
+                    now,
+                )
+            });
             if self.windows.get(&id) != Some(window) {
                 state.updated_at = now;
             }
@@ -489,6 +512,17 @@ impl Manager {
             .retain(|id, _| self.windows.contains_key(id) || snapshot.unavailable.contains(id));
         self.focus_history
             .retain(|id| self.window_state.contains_key(id));
+        // IDs increase in snapshot order, which keeps a first layout stable.
+        new.sort_unstable_by_key(|id| id.0);
+        self.order.splice(0..0, new);
+        self.order.retain(|id| self.window_state.contains_key(id));
+        self.settled.retain(|id, _| self.windows.contains_key(id));
+        self.stubborn
+            .retain(|id| self.window_state.contains_key(id));
+        if first && let Some(id) = focused {
+            self.order.retain(|other| *other != id);
+            self.order.insert(0, id);
+        }
         if focused != self.focused
             && let Some(id) = focused
         {
@@ -1094,7 +1128,7 @@ mod tests {
         let id = WindowId(1);
         let before = manager.window_state.get_mut(&id).unwrap();
         before.floating = true;
-        before.tags.push("work".into());
+        before.tags = Tags::single(4).unwrap();
         let first_seen = before.first_seen;
         let last_focused = before.last_focused;
         manager.active_workspace.id = WorkspaceId("two".into());
@@ -1109,7 +1143,7 @@ mod tests {
         assert_eq!(after.state.first_seen, first_seen);
         assert_eq!(after.state.last_focused, last_focused);
         assert!(after.state.floating);
-        assert_eq!(after.state.tags, ["work"]);
+        assert_eq!(after.state.tags, Tags::single(4).unwrap());
         assert_eq!(after.state.workspace_id.0, "one");
         assert!(!manager.window_state.contains_key(&WindowId(2)));
         assert!(!manager.windows.contains_key(&WindowId(2)));

@@ -138,23 +138,45 @@ fn print_bindings(mut out: impl Write) -> io::Result<()> {
         match binding.action {
             Action::SetMode(mode) => writeln!(out, "enter {mode:?}"),
             Action::Press(key) => writeln!(out, "press {key:?}"),
-            Action::Send(command) => writeln!(out, "{}", invocation(command)),
+            Action::Send(command) => writeln!(out, "{}", describe(command)),
         }?;
     }
     Ok(())
 }
 
-fn invocation(command: WindowCommand) -> &'static str {
-    match command {
-        WindowCommand::MoveLeft => "iwm move left",
-        WindowCommand::MoveDown => "iwm move down",
-        WindowCommand::MoveUp => "iwm move up",
-        WindowCommand::MoveRight => "iwm move right",
-        WindowCommand::ResizeLeft => "iwm resize left",
-        WindowCommand::ResizeLeftLarge => "iwm resize left --large",
-        WindowCommand::ResizeRight => "iwm resize right",
-        WindowCommand::ResizeRightLarge => "iwm resize right --large",
-    }
+/// The matching one-shot invocation, or what the command does inside `iwm run`.
+fn describe(command: WindowCommand) -> String {
+    use WindowCommand as C;
+
+    let text = match command {
+        C::MoveLeft => "iwm move left",
+        C::MoveDown => "iwm move down",
+        C::MoveUp => "iwm move up",
+        C::MoveRight => "iwm move right",
+        C::ResizeLeft => "iwm resize left",
+        C::ResizeLeftLarge => "iwm resize left --large",
+        C::ResizeRight => "iwm resize right",
+        C::ResizeRightLarge => "iwm resize right --large",
+        C::FocusNext => "focus the next window",
+        C::FocusPrevious => "focus the previous window",
+        C::SwapNext => "swap with the next window",
+        C::SwapPrevious => "swap with the previous window",
+        C::Zoom => "make the window the first tile",
+        C::GrowMaster => "grow the first tile",
+        C::ShrinkMaster => "shrink the first tile",
+        C::ToggleMonocle => "switch between spiral and monocle",
+        C::ToggleFloating => "float or tile the window",
+        C::Close => "close the window",
+        C::ViewAll => "view all tags",
+        C::ViewPrevious => "view the previous tags",
+        C::TagAll => "put the window on all tags",
+        C::Quit => "restore hidden windows and quit",
+        C::View(tag) => return format!("view tag {tag}"),
+        C::ToggleView(tag) => return format!("show or hide tag {tag}"),
+        C::Tag(tag) => return format!("move the window to tag {tag}"),
+        C::ToggleTag(tag) => return format!("add or remove tag {tag} on the window"),
+    };
+    text.into()
 }
 
 fn print_json(value: &(impl serde::Serialize + ?Sized)) -> io::Result<()> {
@@ -173,7 +195,11 @@ mod tests {
             let Action::Send(expected) = binding.action else {
                 continue;
             };
-            let cli = Cli::try_parse_from(invocation(expected).split_whitespace()).unwrap();
+            let invocation = describe(expected);
+            if !invocation.starts_with("iwm ") {
+                continue;
+            }
+            let cli = Cli::try_parse_from(invocation.split_whitespace()).unwrap();
             let actual = match cli.command {
                 Command::Move {
                     direction: Some(direction),

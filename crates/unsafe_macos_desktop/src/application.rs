@@ -61,20 +61,29 @@ struct Tracked {
 
 impl Tracked {
     fn set_minimized(&self, target: bool) -> Result<(), WindowError> {
+        if self.request_minimized(target)? {
+            self.confirm_minimized(target)?;
+        }
+        Ok(())
+    }
+
+    /// Ask for the state without waiting. Return whether the app can confirm the change.
+    fn request_minimized(&self, target: bool) -> Result<bool, WindowError> {
         let current = accessibility::minimized(&self.element)?;
         if current == Some(target) || (current.is_none() && !target) {
-            return Ok(());
+            return Ok(false);
         }
         accessibility::perform(&self.element, WindowAction::Minimize(target))?;
         // Some windows expose only the minimize button, with no state to poll.
-        if current.is_some() {
-            confirm(
-                Duration::from_secs(1),
-                WindowError::MinimizeNotConfirmed(self.id),
-                || Ok(accessibility::minimized(&self.element)? == Some(target)),
-            )?;
-        }
-        Ok(())
+        Ok(current.is_some())
+    }
+
+    fn confirm_minimized(&self, target: bool) -> Result<(), WindowError> {
+        confirm(
+            Duration::from_secs(1),
+            WindowError::MinimizeNotConfirmed(self.id),
+            || Ok(accessibility::minimized(&self.element)? == Some(target)),
+        )
     }
 }
 
@@ -146,11 +155,26 @@ impl Desktop {
             ..Snapshot::default()
         };
         let mut tracked = Vec::with_capacity(self.tracked.len());
+        let records = if quartz_only {
+            None
+        } else {
+            quartz_windows(false)
+        };
+        let owns_window = |pid| {
+            records
+                .as_ref()
+                .is_none_or(|all| all.iter().any(|w| w.pid == pid && w.layer == 0))
+        };
         for_each_application(|app, info| {
             let pid = info.pid;
             let active = info.active;
+            let regular = info.activation_policy == NSApplicationActivationPolicy::Regular.0;
             result.applications.push(info);
             if quartz_only {
+                return Ok(());
+            }
+            // A helper process without windows can block an AX read until it times out.
+            if !regular && !owns_window(pid) && !self.tracked.iter().any(|old| &old.app == app) {
                 return Ok(());
             }
             let owner = accessibility::application(pid);
@@ -208,7 +232,7 @@ impl Desktop {
                 .collect();
             return Ok(result);
         }
-        if let Some(records) = quartz_windows(false) {
+        if let Some(records) = records {
             result.attach_quartz(records);
         }
         self.tracked = tracked;
@@ -258,6 +282,31 @@ impl Desktop {
     /// Returns an error for stale IDs, denied access, rejected requests or a timeout.
     pub fn minimize_window(&self, id: WindowId) -> Result<(), WindowError> {
         autoreleasepool(|_| self.live_window(id)?.set_minimized(true))
+    }
+
+    /// Minimize (`true`) or restore (`false`) several tracked windows without activating them.
+    /// All requests start before the first confirmation, so the animations overlap.
+    /// The results keep the order of `changes`.
+    pub fn set_minimized(&self, changes: &[(WindowId, bool)]) -> Vec<Result<(), WindowError>> {
+        autoreleasepool(|_| {
+            let requests: Vec<_> = changes
+                .iter()
+                .map(|&(id, target)| {
+                    let window = self.live_window(id)?;
+                    Ok((window, target, window.request_minimized(target)?))
+                })
+                .collect();
+            requests
+                .into_iter()
+                .map(|request| {
+                    let (window, target, confirmable) = request?;
+                    if confirmable {
+                        window.confirm_minimized(target)?;
+                    }
+                    Ok(())
+                })
+                .collect()
+        })
     }
 
     /// Restore a minimized window and fill its display's usable area without entering full screen.

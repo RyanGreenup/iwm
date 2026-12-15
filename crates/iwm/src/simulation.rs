@@ -89,7 +89,9 @@ pub fn simulate(mut frame: Rect, keys: &[Shortcut]) -> impl Iterator<Item = Step
             .map(|(_, binding)| binding.action);
         match action {
             Some(Action::SetMode(next)) => mode = next,
-            Some(Action::Send(command)) => frame = plan(command, frame).0,
+            Some(Action::Send(command)) => {
+                frame = plan(command, frame).map_or(frame, |(target, _)| target);
+            }
             Some(Action::Press(_)) | None => {}
         }
         Step {
