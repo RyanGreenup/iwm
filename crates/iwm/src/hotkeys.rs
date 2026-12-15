@@ -1,6 +1,10 @@
-//! Default keyboard shortcuts for the window manager.
+//! Install and run the window manager's keyboard shortcuts.
 
-use macos_desktop::{Action, Binding, KeyCode, Modifiers};
+#[cfg(target_os = "macos")]
+use macos_desktop::{HotkeyEvent, HotkeyTap, HotkeyTapError, KeyCode};
+
+#[cfg(target_os = "macos")]
+use crate::config::Config;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Mode {
@@ -15,32 +19,20 @@ pub enum Command {
     ResizeRight,
 }
 
-/// Command+R enters resize mode. Escape returns to normal mode.
-/// Hold H or L to resize at the macOS keyboard repeat rate.
-/// In normal mode, Caps Lock also sends Escape. Caps Lock still toggles.
-pub const BINDINGS: [Binding<Mode, Command>; 5] = {
-    use Action::{Press, Send, SetMode};
-    use Command::{ResizeLeft, ResizeRight};
-    use KeyCode::{AnsiH, AnsiL, AnsiR, CapsLock, Escape};
-    use Mode::{Normal, Resize};
-
-    [
-        Binding::new(Normal, Modifiers::COMMAND, AnsiR, SetMode(Resize)),
-        Binding::new(Normal, Modifiers::NONE, CapsLock, Press(Escape)),
-        Binding::new(Resize, Modifiers::NONE, AnsiH, Send(ResizeLeft)).repeatable(),
-        Binding::new(Resize, Modifiers::NONE, AnsiL, Send(ResizeRight)).repeatable(),
-        Binding::new(Resize, Modifiers::NONE, Escape, SetMode(Normal)),
-    ]
-};
-
-/// PC layout: Control, Super (Command), Alt (Option), Space. Globe stays in place.
-/// Pass this to `install_with_remaps` instead of changing system preferences.
-pub const PC_LAYOUT: [(KeyCode, KeyCode); 4] = [
-    (KeyCode::Option, KeyCode::Command),
-    (KeyCode::Command, KeyCode::Option),
-    (KeyCode::RightOption, KeyCode::RightCommand),
-    (KeyCode::RightCommand, KeyCode::RightOption),
-];
+#[cfg(target_os = "macos")]
+impl Config<'_> {
+    /// Install these shortcuts on the current thread's run loop.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid mappings or if macOS cannot start the tap.
+    pub fn install(
+        self,
+        sender: std::sync::mpsc::Sender<HotkeyEvent<Command>>,
+    ) -> Result<HotkeyTap<Command>, HotkeyTapError> {
+        HotkeyTap::install_with_remaps(self.bindings.iter().copied(), self.remaps, sender)
+    }
+}
 
 /// Install the default shortcuts on the current thread's run loop.
 ///
@@ -49,9 +41,9 @@ pub const PC_LAYOUT: [(KeyCode, KeyCode); 4] = [
 /// Returns the installation error if macOS cannot start the tap.
 #[cfg(target_os = "macos")]
 pub fn install(
-    sender: std::sync::mpsc::Sender<macos_desktop::HotkeyEvent<Command>>,
-) -> Result<macos_desktop::HotkeyTap<Command>, macos_desktop::HotkeyTapError> {
-    macos_desktop::HotkeyTap::install(BINDINGS, sender)
+    sender: std::sync::mpsc::Sender<HotkeyEvent<Command>>,
+) -> Result<HotkeyTap<Command>, HotkeyTapError> {
+    Config::default().install(sender)
 }
 
 /// Install the default shortcuts on a custom keyboard layout.
@@ -62,9 +54,13 @@ pub fn install(
 #[cfg(target_os = "macos")]
 pub fn install_with_remaps(
     remaps: &[(KeyCode, KeyCode)],
-    sender: std::sync::mpsc::Sender<macos_desktop::HotkeyEvent<Command>>,
-) -> Result<macos_desktop::HotkeyTap<Command>, macos_desktop::HotkeyTapError> {
-    macos_desktop::HotkeyTap::install_with_remaps(BINDINGS, remaps, sender)
+    sender: std::sync::mpsc::Sender<HotkeyEvent<Command>>,
+) -> Result<HotkeyTap<Command>, HotkeyTapError> {
+    Config {
+        remaps,
+        ..Config::default()
+    }
+    .install(sender)
 }
 
 /// Drive the default tap on this thread. The worker can own a desktop and a
@@ -78,8 +74,8 @@ pub fn install_with_remaps(
 /// Propagates a panic from the worker.
 #[cfg(target_os = "macos")]
 pub fn run<T: Send>(
-    worker: impl FnOnce(std::sync::mpsc::Receiver<macos_desktop::HotkeyEvent<Command>>) -> T + Send,
-) -> Result<T, macos_desktop::HotkeyTapError> {
+    worker: impl FnOnce(std::sync::mpsc::Receiver<HotkeyEvent<Command>>) -> T + Send,
+) -> Result<T, HotkeyTapError> {
     let (sender, receiver) = std::sync::mpsc::channel();
     let tap = install(sender)?;
     Ok(std::thread::scope(|scope| {
