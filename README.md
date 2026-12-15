@@ -16,7 +16,7 @@ iwm bindings --json           # Print the binding records in match order
 iwm config default > iwm.json
 iwm config schema > iwm.schema.json
 iwm snapshot                  # Print the current desktop as JSON on macOS
-iwm run                       # Start the default shortcuts on macOS
+iwm run                       # Start the window manager and its shortcuts on macOS
 ```
 
 Shell completions:
@@ -58,6 +58,68 @@ modifiers. Press Escape to return to normal mode.
 Press Command+R to enter resize mode. H shrinks the window and L widens it. Hold
 either key for repeated 20-point steps. Add Shift for one large step. Press
 Escape to return to normal mode.
+
+### Run the window manager on macOS
+
+```sh
+iwm run                       # Tile the windows and respond to the shortcuts
+iwm -v run                    # Also log each command and the state after it to stderr
+```
+
+`iwm run` works like dwm. It tiles the standard windows of each display in a
+spiral and keeps them tiled while it runs. A new window becomes the first tile
+and takes the left half. The process needs Accessibility permission. It stays in
+the foreground of its terminal until you quit it.
+
+| Shortcut | Action |
+|----------|--------|
+| Command+J, Command+K | Focus the next or the previous window of the spiral |
+| Command+Shift+J, Command+Shift+K | Swap the window with the next or the previous one |
+| Command+Return | Make the window the first tile. On the first tile, swap with the second |
+| Command+H, Command+L | Shrink or grow the first tile by 5% |
+| Command+M | Switch between the spiral and monocle, where every window fills the display |
+| Command+Shift+Space | Float the window, or tile it again |
+| Command+Shift+C | Close the window |
+| Command+1 to Command+9 | View one tag |
+| Command+Shift+1 to 9 | Move the window to one tag |
+| Command+Control+1 to 9 | Add a tag to the view, or remove it |
+| Command+Control+Shift+1 to 9 | Add a tag to the window, or remove it |
+| Command+0 | View all tags |
+| Command+Shift+0 | Put the window on all tags |
+| Command+Grave | Return to the previous view |
+| Command+Shift+E | Restore the hidden windows and quit |
+
+`iwm bindings` prints the full list. These shortcuts replace the app shortcuts
+with the same keys while `iwm run` is active. For example, Command+H does not
+hide the app and Command+M does not minimize the window.
+
+**Tags.** Each window has one or more of the tags 1 to 9. A new window gets the
+tags in view. iwm starts with tag 1 in view, so all windows start on tag 1. A
+window shows if one of its tags is in view. iwm minimizes the other windows to
+the Dock and restores them when their tag comes into view. If you restore a
+hidden window from the Dock, the view changes to the tags of that window. A
+window that you minimize yourself stays minimized.
+
+**Floating windows.** A floating window keeps its own frame when the others
+are tiled. The move and resize shortcuts below float a tiled window first.
+Dialogs, panels and windows that cannot move or resize are never tiled.
+
+**Quit.** Command+Shift+E, Control+C in the terminal and the signals `HUP`,
+`INT` and `TERM` restore every window that iwm minimized before the process
+exits. `kill -9` does not. After it, restore the windows from the Dock.
+
+**Limits.**
+
+- macOS plays the minimize animation for each window, one window of an app at
+  a time. A view change with several windows of one app takes a few seconds. To
+  shorten it, select the Scale effect under System Settings, Desktop & Dock,
+  "Minimize windows using".
+- iwm polls the desktop once a second. A window that you open, close or drag
+  is tiled on the next poll.
+- Tags and the window order are lost when iwm exits.
+- iwm manages the current Space only. Windows on other Spaces and windows of
+  hidden apps stay where they are.
+- An app that enforces a minimum window size can overlap its neighbors.
 
 ### Tile all windows on macOS
 

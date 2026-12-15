@@ -327,7 +327,7 @@ impl Desktop {
     }
 
     /// Minimize a tracked window without activating its owner.
-    /// If the app reports the minimized state, wait up to one second for confirmation.
+    /// If the app reports the minimized state, wait up to six seconds for confirmation.
     /// For apps that expose only a button, success means the app accepted the press.
     ///
     /// # Errors
@@ -341,31 +341,26 @@ impl Desktop {
     /// The results keep the order of `changes`.
     pub fn set_minimized(&self, changes: &[(WindowId, bool)]) -> Vec<Result<(), WindowError>> {
         autoreleasepool(|_| {
-            let mut requests: Vec<(Option<MinimizeRequest<'_>>, Option<WindowError>)> = changes
-                .iter()
-                .map(|&(id, target)| match self.live_window(id) {
-                    Ok(window) => (
-                        Some((window, target, window.request_minimized(target))),
-                        None,
-                    ),
-                    Err(error) => (None, Some(error)),
-                })
-                .collect();
-            let mut live: Vec<_> = requests
-                .iter_mut()
-                .filter_map(|(request, _)| request.take())
-                .collect();
-            confirm_all(&mut live);
-            let mut live = live.into_iter();
-            requests
-                .into_iter()
-                .map(|(_, error)| match error {
-                    Some(error) => Err(error),
-                    None => live
-                        .next()
-                        .map_or(Ok(()), |(_, _, result)| result.map(drop)),
-                })
-                .collect()
+            let mut results: Vec<Result<(), WindowError>> = Vec::with_capacity(changes.len());
+            let mut requests = Vec::with_capacity(changes.len());
+            for (index, &(id, target)) in changes.iter().enumerate() {
+                match self.live_window(id) {
+                    Ok(window) => {
+                        requests.push((window, target, window.request_minimized(target)));
+                        results.push(Ok(()));
+                    }
+                    Err(error) => results.push(Err(error)),
+                }
+                debug_assert_eq!(results.len(), index + 1);
+            }
+            confirm_all(&mut requests);
+            let mut confirmed = requests.into_iter();
+            for result in results.iter_mut().filter(|result| result.is_ok()) {
+                if let Some((_, _, Err(error))) = confirmed.next() {
+                    *result = Err(error);
+                }
+            }
+            results
         })
     }
 
