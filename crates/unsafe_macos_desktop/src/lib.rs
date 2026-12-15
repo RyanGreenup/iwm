@@ -9,7 +9,6 @@ mod hotkey;
 mod keycode_map;
 #[cfg(target_os = "macos")]
 mod quartz;
-#[cfg(any(target_os = "macos", test))]
 #[path = "hotkeys/remap.rs"]
 mod remap;
 #[cfg(target_os = "macos")]
@@ -27,6 +26,7 @@ pub use hotkey::{HotkeyTap, HotkeyTapError};
 pub use keycode_map::KeyCode;
 #[cfg(target_os = "macos")]
 pub use quartz::{cursor_position, quartz_windows};
+pub use remap::validate_remaps;
 pub use window::{Application, QuartzWindow, Rect, Snapshot, Window, WindowCapabilities, WindowId};
 
 pub fn add(left: u64, right: u64) -> u64 {

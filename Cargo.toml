@@ -23,6 +23,7 @@ workspace_checks = { path = "crates/workspace_checks" }
 bitflags = "2.13.2"
 clap = { version = "4.6.9", features = ["derive", "env"] }
 clap_complete = "4.6.12"
+garde = { version = "0.23.0", features = ["derive"] }
 objc2 = "0.6.5"
 objc2-app-kit = "0.3.2"
 objc2-application-services = "0.3.2"

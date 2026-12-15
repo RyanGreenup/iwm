@@ -113,13 +113,20 @@ impl Manager {
             self.refresh()?;
         }
 
-        let (id, width, height) = match command {
+        let (id, width, height) = self
+            .execute_method_for_command(command)
+            .ok_or(WindowError::NoFocusedFrame)?;
+        self.desktop
+            .perform(id, WindowAction::Resize { width, height })
+    }
+
+    /// Maps commands to methods of the manager
+    #[cfg(target_os = "macos")]
+    fn execute_method_for_command(&mut self, command: Command) -> Option<(WindowId, f64, f64)> {
+        match command {
             Command::ResizeLeft => self.resize_target_left(),
             Command::ResizeRight => self.resize_target_right(),
         }
-        .ok_or(WindowError::NoFocusedFrame)?;
-        self.desktop
-            .perform(id, WindowAction::Resize { width, height })
     }
 
     #[cfg(any(target_os = "macos", test))]

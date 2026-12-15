@@ -31,6 +31,26 @@ bitflags::bitflags! {
 }
 
 /// What to do instead of delivering a matching key press.
+///
+/// Actions are distinct from commands:
+///
+/// - Commands
+///   - Are owned by the compositor (e.g. Quartz in MacOS), Send dispatches a command than [`execute_action_for_command`] maps to a method of the manager.
+/// - Actions
+///   - Are concepts introduced by this codebase (e.g. Keymap modes), an enum variant can maps a keybinding to the action.
+///     
+/// So the flow is:
+///
+/// 1. Keybindings
+///    - Config resolves to either (defined in the rules var of [`Bindings::new`]):
+///      1. Action
+///         - [`Bindings::perform`] implements the logic
+///      2. Command
+///         - [`Manager::execute`] calls [`Manager::execute_action_for_command`]
+///           - Maps the command to a method
+///           - Calls the method
+///      
+/// 2.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, schemars::JsonSchema)]
 pub enum Action<M, C> {
     SetMode(M),
@@ -276,6 +296,8 @@ mod native {
     /// Why the session event tap could not start.
     #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
     pub enum HotkeyTapError {
+        #[error("invalid binding at index {index}: {reason}")]
+        InvalidBinding { index: usize, reason: &'static str },
         #[error("invalid remap for {0:?}: use a unique source and map within the same key type")]
         InvalidRemap(KeyCode),
         #[error("enable Accessibility access for this app in System Settings")]

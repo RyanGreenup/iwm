@@ -4,6 +4,10 @@ use crate::keycode_map::KEY_SLOTS;
 // IOKit/hidsystem/IOLLEvent.h: NX_*MASK and NX_DEVICE*KEYMASK.
 // Quartz reports both the modifier family and the physical side of the key.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(
+    not(any(target_os = "macos", test)),
+    expect(dead_code, reason = "Only Quartz needs the physical side flags")
+)]
 struct Modifier {
     key: KeyCode,
     family: u64,
@@ -49,30 +53,55 @@ fn modifier(key: KeyCode) -> Option<Modifier> {
     MODIFIERS.into_iter().find(|entry| entry.key == key)
 }
 
+impl KeyCode {
+    /// Modifier keys change flags instead of sending ordinary key presses.
+    /// The tap handles Caps Lock separately.
+    pub fn is_modifier(self) -> bool {
+        modifier(self).is_some()
+    }
+}
+
+/// Check physical key mappings without installing a keyboard tap.
+///
+/// # Errors
+/// Returns the first duplicate source or source with an incompatible target.
+pub fn validate_remaps(remaps: &[(KeyCode, KeyCode)]) -> Result<(), KeyCode> {
+    remap_targets(remaps).map(|_| ())
+}
+
+fn remap_targets(
+    remaps: &[(KeyCode, KeyCode)],
+) -> Result<([Option<KeyCode>; KEY_SLOTS], u64), KeyCode> {
+    let mut keys = [None; KEY_SLOTS];
+    let mut families = 0;
+    for &(source, target) in remaps {
+        if keys[usize::from(source.raw())].replace(target).is_some() {
+            return Err(source);
+        }
+        if source == target {
+            continue;
+        }
+        match (modifier(source), modifier(target)) {
+            (Some(from), Some(_)) => families |= from.family,
+            (None, None) if source != KeyCode::CapsLock && target != KeyCode::CapsLock => {}
+            _ => return Err(source),
+        }
+    }
+    Ok((keys, families))
+}
+
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug)]
 pub(crate) struct KeyMap {
     keys: [Option<KeyCode>; KEY_SLOTS],
     modifiers: Vec<(Modifier, Modifier)>,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl KeyMap {
     // Compile once. Each source maps directly to its destination, never through another rule.
     pub(crate) fn new(remaps: &[(KeyCode, KeyCode)]) -> Result<Self, KeyCode> {
-        let mut keys = [None; KEY_SLOTS];
-        let mut families = 0;
-        for &(source, target) in remaps {
-            if keys[usize::from(source.raw())].replace(target).is_some() {
-                return Err(source);
-            }
-            if source == target {
-                continue;
-            }
-            match (modifier(source), modifier(target)) {
-                (Some(from), Some(_)) => families |= from.family,
-                (None, None) if source != KeyCode::CapsLock && target != KeyCode::CapsLock => {}
-                _ => return Err(source),
-            }
-        }
+        let (keys, families) = remap_targets(remaps)?;
         // Include an unchanged sibling so it can keep the original family flag set.
         let mut modifiers = Vec::new();
         for from in MODIFIERS {

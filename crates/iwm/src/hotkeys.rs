@@ -27,11 +27,15 @@ impl Config<'_> {
     ///
     /// # Errors
     ///
-    /// Returns an error for invalid mappings or if macOS cannot start the tap.
+    /// Returns an error for invalid bindings or mappings, or if macOS cannot start the tap.
     pub fn install(
         self,
         sender: std::sync::mpsc::Sender<HotkeyEvent<Command>>,
     ) -> Result<HotkeyTap<Command>, HotkeyTapError> {
+        for (index, binding) in self.bindings.iter().enumerate() {
+            crate::config::check_binding(binding)
+                .map_err(|reason| HotkeyTapError::InvalidBinding { index, reason })?;
+        }
         HotkeyTap::install_with_remaps(self.bindings.iter().copied(), self.remaps, sender)
     }
 }

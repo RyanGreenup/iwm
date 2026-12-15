@@ -6,7 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-garde = "0.23.0"
+garde.workspace = true
 macos_desktop.workspace = true
 schemars.workspace = true
 serde.workspace = true

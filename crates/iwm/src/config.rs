@@ -2,6 +2,9 @@
 //!
 //! ```
 //! use iwm::config::Config;
+//! use garde::Validate;
+//!
+//! Config::default().validate().unwrap();
 //!
 //! let schema = schemars::schema_for!(Config<'_>);
 //! let pair = &schema.as_value()["properties"]["remaps"]["items"];
@@ -13,13 +16,38 @@ use macos_desktop::{Action, Binding, KeyCode, Modifiers};
 
 use crate::hotkeys::{Command, Mode};
 
-#[derive(Clone, Copy, Debug, schemars::JsonSchema)]
+#[derive(Clone, Copy, Debug, garde::Validate, schemars::JsonSchema)]
 pub struct Config<'a> {
     /// The first matching binding wins.
+    #[garde(inner(custom(|binding, &()| check_binding(binding).map_err(garde::Error::new))))]
     pub bindings: &'a [Binding<Mode, Command>],
     /// Physical-to-logical key pairs applied before shortcut matching.
     #[schemars(default)]
+    #[garde(custom(|remaps, &()| check_remaps(remaps)))]
     pub remaps: &'a [(KeyCode, KeyCode)],
+}
+
+pub(crate) fn check_binding(binding: &Binding<Mode, Command>) -> Result<(), &'static str> {
+    if binding.key.is_modifier() {
+        return Err("put modifier keys in modifiers, not key");
+    }
+    if !Modifiers::all().contains(binding.modifiers) {
+        return Err("unknown modifier flags");
+    }
+    if binding.repeat
+        && (binding.key == KeyCode::CapsLock || matches!(binding.action, Action::SetMode(_)))
+    {
+        return Err("Caps Lock and mode switches cannot repeat");
+    }
+    Ok(())
+}
+
+fn check_remaps(remaps: &[(KeyCode, KeyCode)]) -> garde::Result {
+    macos_desktop::validate_remaps(remaps).map_err(|key| {
+        garde::Error::new(format!(
+            "duplicate source or incompatible target for {key:?}"
+        ))
+    })
 }
 
 impl Default for Config<'_> {
@@ -31,9 +59,7 @@ impl Default for Config<'_> {
     }
 }
 
-/// Command+R enters resize mode. Escape returns to normal mode.
-/// Hold H or L to resize at the macOS keyboard repeat rate.
-/// In normal mode, Caps Lock also sends Escape. Caps Lock still toggles.
+/// Maps keybindings to commands
 pub const BINDINGS: &[Binding<Mode, Command>] = {
     use Action::{Press, Send, SetMode};
     use Command::{ResizeLeft, ResizeRight};
@@ -60,3 +86,64 @@ pub const PC_LAYOUT: &[(KeyCode, KeyCode)] = &[
     (KeyCode::RightOption, KeyCode::RightCommand),
     (KeyCode::RightCommand, KeyCode::RightOption),
 ];
+
+#[cfg(test)]
+mod tests {
+    use garde::Validate;
+
+    use super::*;
+    use KeyCode::{AnsiH, AnsiL, CapsLock, Option, Shift};
+
+    #[test]
+    fn accepts_modifier_swaps_and_empty_shortcuts() {
+        Config {
+            bindings: &[],
+            remaps: PC_LAYOUT,
+        }
+        .validate()
+        .unwrap();
+    }
+
+    #[test]
+    fn rejects_duplicate_sources_and_cross_type_remaps() {
+        for remaps in [
+            &[(AnsiH, AnsiL), (AnsiH, AnsiH)][..],
+            &[(Option, AnsiL)],
+            &[(AnsiH, CapsLock)],
+        ] {
+            let config = Config {
+                remaps,
+                ..Config::default()
+            };
+            assert!(config.validate().is_err(), "{remaps:?}");
+        }
+    }
+
+    #[test]
+    fn reports_each_unusable_binding_by_index() {
+        let send = Action::Send(Command::ResizeLeft);
+        let bindings = [
+            Binding::new(Mode::Normal, Modifiers::NONE, Shift, send),
+            Binding::new(Mode::Normal, Modifiers::NONE, CapsLock, send).repeatable(),
+            Binding::new(
+                Mode::Normal,
+                Modifiers::NONE,
+                AnsiL,
+                Action::SetMode(Mode::Resize),
+            )
+            .repeatable(),
+            Binding::new(Mode::Normal, Modifiers::from_bits_retain(128), AnsiH, send),
+        ];
+        let errors = Config {
+            bindings: &bindings,
+            remaps: &[],
+        }
+        .validate()
+        .unwrap_err();
+        let paths: Vec<_> = errors.iter().map(|(path, _)| path.to_string()).collect();
+        assert_eq!(
+            paths,
+            ["bindings[0]", "bindings[1]", "bindings[2]", "bindings[3]"]
+        );
+    }
+}
