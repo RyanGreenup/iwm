@@ -8,6 +8,7 @@
 //! `service`.
 
 mod domain;
+pub mod hotkeys;
 mod service;
 
 pub use crate::domain::Sum;

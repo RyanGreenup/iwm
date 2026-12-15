@@ -1,49 +1,113 @@
+#[cfg(any(target_os = "macos", test))]
 use std::sync::mpsc::Sender;
 
 use crate::KeyCode;
 
-/// A resize request or a notification from the keyboard tap.
+/// A message from the keyboard tap.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HotkeyCommand {
-    ResizeLeft,
-    ResizeRight,
+pub enum HotkeyEvent<C> {
+    Command(C),
     /// The user disabled the tap or macOS could not restart it after a timeout.
     TapDisabled,
 }
 
+bitflags::bitflags! {
+    /// Shortcut modifiers. Combine them with `|`. Caps Lock does not affect matching.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub struct Modifiers: u8 {
+        const NONE = 0;
+        const COMMAND = 1;
+        const SHIFT = 1 << 1;
+        const CONTROL = 1 << 2;
+        const OPTION = 1 << 3;
+        const FN = 1 << 4;
+    }
+}
+
+/// What to do instead of delivering a matching key press.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Modifiers {
-    None,
-    Command,
-    Other,
+pub enum Action<M, C> {
+    SetMode(M),
+    Send(C),
+    /// Send an unmodified key press to the taps and apps downstream.
+    Press(KeyCode),
 }
 
-#[derive(Debug, Eq, PartialEq)]
-enum Mode {
-    Normal,
-    Resize,
-    Disabled,
+/// An exact match on mode, modifiers and physical key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Binding<M, C> {
+    pub mode: M,
+    pub modifiers: Modifiers,
+    pub key: KeyCode,
+    pub action: Action<M, C>,
 }
 
+impl<M, C> Binding<M, C> {
+    #[must_use]
+    pub const fn new(mode: M, modifiers: Modifiers, key: KeyCode, action: Action<M, C>) -> Self {
+        Self {
+            mode,
+            modifiers,
+            key,
+            action,
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug)]
-struct Bindings {
-    mode: Mode,
-    commands: Sender<HotkeyCommand>,
+struct Bindings<C> {
+    rules: Vec<Binding<usize, C>>,
+    mode: Option<usize>,
+    commands: Sender<HotkeyEvent<C>>,
     consumed: u128,
     caps_lock_on: bool,
 }
 
-impl Bindings {
-    fn new(commands: Sender<HotkeyCommand>, caps_lock_on: bool) -> Self {
+#[cfg(any(target_os = "macos", test))]
+impl<C: Copy> Bindings<C> {
+    fn new<M: Default + Eq>(
+        bindings: impl IntoIterator<Item = Binding<M, C>>,
+        commands: Sender<HotkeyEvent<C>>,
+        caps_lock_on: bool,
+    ) -> Self {
+        // Resolve modes once. The Quartz callback never calls consumer-defined Eq or Default.
+        let mut modes = vec![M::default()];
+        let mut mode_id = |mode: M| {
+            if let Some(id) = modes.iter().position(|m| *m == mode) {
+                return id;
+            }
+            modes.push(mode);
+            modes.len() - 1
+        };
+        let rules = bindings
+            .into_iter()
+            .map(|binding| {
+                let mode = mode_id(binding.mode);
+                let action = match binding.action {
+                    Action::SetMode(next) => Action::SetMode(mode_id(next)),
+                    Action::Send(command) => Action::Send(command),
+                    Action::Press(key) => Action::Press(key),
+                };
+                Binding::new(mode, binding.modifiers, binding.key, action)
+            })
+            .collect();
         Self {
-            mode: Mode::Normal,
+            rules,
+            mode: Some(0),
             commands,
             consumed: 0,
             caps_lock_on,
         }
     }
 
-    fn key_down(&mut self, key: KeyCode, modifiers: Modifiers, repeat: bool) -> bool {
+    fn key_down(
+        &mut self,
+        key: KeyCode,
+        modifiers: Modifiers,
+        repeat: bool,
+        post: impl FnOnce(KeyCode) -> bool,
+    ) -> bool {
         let bit = 1_u128 << key.raw();
         if repeat {
             return self.consumed & bit != 0;
@@ -51,25 +115,34 @@ impl Bindings {
         // A fresh press supersedes a release that the tap missed.
         self.consumed &= !bit;
 
-        let command = match (&self.mode, key, modifiers) {
-            (Mode::Normal, KeyCode::AnsiR, Modifiers::Command) => {
-                self.mode = Mode::Resize;
-                None
-            }
-            (Mode::Resize, KeyCode::Escape, Modifiers::None) => {
-                self.mode = Mode::Normal;
-                None
-            }
-            (Mode::Resize, KeyCode::AnsiH, Modifiers::None) => Some(HotkeyCommand::ResizeLeft),
-            (Mode::Resize, KeyCode::AnsiL, Modifiers::None) => Some(HotkeyCommand::ResizeRight),
-            _ => return false,
-        };
-        if command.is_some_and(|command| self.commands.send(command).is_err()) {
-            self.mode = Mode::Disabled;
+        let Some(mode) = self.mode else {
             return false;
+        };
+        let Some(rule) = self
+            .rules
+            .iter()
+            .find(|rule| rule.mode == mode && rule.key == key && rule.modifiers == modifiers)
+        else {
+            return false;
+        };
+        match rule.action {
+            Action::SetMode(mode) => self.mode = Some(mode),
+            Action::Send(command) => {
+                if self.commands.send(HotkeyEvent::Command(command)).is_err() {
+                    self.mode = None;
+                    return false;
+                }
+            }
+            Action::Press(output) => {
+                if !post(output) {
+                    return false;
+                }
+            }
         }
-
-        self.consumed |= bit;
+        // Caps Lock changes arrive as flags, without a matching key-up.
+        if key != KeyCode::CapsLock {
+            self.consumed |= bit;
+        }
         true
     }
 
@@ -80,19 +153,18 @@ impl Bindings {
         was_consumed
     }
 
-    fn caps_lock_changed(&mut self, is_on: bool, modifiers: Modifiers) -> bool {
-        let was_on = std::mem::replace(&mut self.caps_lock_on, is_on);
-        was_on != is_on && self.mode == Mode::Normal && modifiers == Modifiers::None
+    fn caps_lock_changed(&mut self, is_on: bool) -> bool {
+        std::mem::replace(&mut self.caps_lock_on, is_on) != is_on
     }
 
-    fn cancel_resize(&mut self) {
-        if self.mode == Mode::Resize {
-            self.mode = Mode::Normal;
+    fn reset_mode(&mut self) {
+        if self.mode.is_some() {
+            self.mode = Some(0);
         }
     }
 
     fn recover(&mut self, caps_lock_on: bool, held: impl Fn(u16) -> bool) {
-        self.cancel_resize();
+        self.reset_mode();
         self.caps_lock_on = caps_lock_on;
         // Ask macOS only about keys whose down event we suppressed.
         for code in 0..128 {
@@ -104,9 +176,8 @@ impl Bindings {
     }
 
     fn disable(&mut self) {
-        if self.mode != Mode::Disabled {
-            self.mode = Mode::Disabled;
-            let _ = self.commands.send(HotkeyCommand::TapDisabled);
+        if self.mode.take().is_some() {
+            let _ = self.commands.send(HotkeyEvent::TapDisabled);
         }
     }
 }
@@ -130,7 +201,7 @@ mod native {
     };
     use thiserror::Error;
 
-    use super::{Bindings, HotkeyCommand, Mode, Modifiers};
+    use super::{Binding, Bindings, HotkeyEvent, Modifiers};
     use crate::KeyCode;
 
     const EVENT_MASK: u64 = (1 << CGEventType::KeyDown.0)
@@ -151,42 +222,44 @@ mod native {
     }
 
     #[derive(Debug)]
-    struct Context {
-        bindings: RefCell<Bindings>,
+    struct Context<C> {
+        bindings: RefCell<Bindings<C>>,
         port: OnceCell<CFRetained<CFMachPort>>,
     }
 
     /// An active session keyboard tap. Dropping it stops filtering events.
     #[must_use = "keep the guard alive while the keyboard tap is in use"]
     #[derive(Debug)]
-    pub struct HotkeyTap {
-        context: Rc<Context>,
+    pub struct HotkeyTap<C> {
+        context: Rc<Context<C>>,
     }
 
-    impl HotkeyTap {
+    impl<C: Copy + 'static> HotkeyTap<C> {
         /// Install a global keyboard tap. Keep the guard and run this thread's run loop.
         ///
-        /// Command+R enters resize mode. Plain H and L send one request per press.
-        /// Plain Escape exits resize mode. Extra shortcut modifiers pass through.
+        /// The initial mode is `M::default()`. The first exact match wins.
+        /// Unmatched keys pass through. Caps Lock matches once per latch change.
         /// The tap suppresses repeats and releases for keys it consumed.
         ///
-        /// In normal mode, an unmodified Caps Lock change sends Escape.
-        /// This does not turn off the system's Caps Lock setting.
+        /// A synthetic key press does not change the system's Caps Lock setting.
         ///
         /// A failed send stops interception of new presses. If the user disables the tap,
-        /// the receiver gets [`HotkeyCommand::TapDisabled`]. Only timeouts trigger a restart.
+        /// the receiver gets [`HotkeyEvent::TapDisabled`]. Only timeouts trigger a restart.
         ///
         /// # Errors
         ///
         /// Installation requires Accessibility access, a run loop and an active Quartz tap.
-        pub fn install(commands: Sender<HotkeyCommand>) -> Result<Self, HotkeyTapError> {
+        pub fn install<M: Default + Eq>(
+            bindings: impl IntoIterator<Item = Binding<M, C>>,
+            commands: Sender<HotkeyEvent<C>>,
+        ) -> Result<Self, HotkeyTapError> {
             // SAFETY: This query takes no pointers and reads the current process's trust status.
             if !unsafe { AXIsProcessTrusted() } {
                 return Err(HotkeyTapError::AccessibilityDenied);
             }
             let run_loop = CFRunLoop::current().ok_or(HotkeyTapError::NoCurrentRunLoop)?;
             let context = Rc::new(Context {
-                bindings: RefCell::new(Bindings::new(commands, caps_lock_on())),
+                bindings: RefCell::new(Bindings::new(bindings, commands, caps_lock_on())),
                 port: OnceCell::new(),
             });
             // SAFETY: The guard owns this context until after its source is invalidated.
@@ -197,7 +270,7 @@ mod native {
                     CGEventTapPlacement::HeadInsertEventTap,
                     CGEventTapOptions::Default,
                     EVENT_MASK,
-                    Some(filter),
+                    Some(filter::<C>),
                     Rc::as_ptr(&context).cast_mut().cast(),
                 )
             }
@@ -214,15 +287,15 @@ mod native {
             Ok(Self { context })
         }
 
-        /// Exit resize mode, for example when the focused application changes.
-        pub fn cancel_resize(&self) {
-            self.context.bindings.borrow_mut().cancel_resize();
+        /// Return to the default mode without losing pending key releases.
+        pub fn reset_mode(&self) {
+            self.context.bindings.borrow_mut().reset_mode();
         }
 
         /// Return whether the tap can intercept new shortcuts.
         #[must_use]
         pub fn is_enabled(&self) -> bool {
-            self.context.bindings.borrow().mode != Mode::Disabled
+            self.context.bindings.borrow().mode.is_some()
                 && self
                     .context
                     .port
@@ -231,7 +304,7 @@ mod native {
         }
     }
 
-    impl Drop for HotkeyTap {
+    impl<C> Drop for HotkeyTap<C> {
         fn drop(&mut self) {
             // Stop delivery and invalidate the source before releasing the callback context.
             if let Some(port) = self.context.port.get() {
@@ -246,29 +319,32 @@ mod native {
     }
 
     fn modifiers(flags: CGEventFlags) -> Modifiers {
-        let shortcuts = flags
-            & (CGEventFlags::MaskCommand
-                | CGEventFlags::MaskControl
-                | CGEventFlags::MaskAlternate
-                | CGEventFlags::MaskShift
-                | CGEventFlags::MaskSecondaryFn);
-        if shortcuts.is_empty() {
-            Modifiers::None
-        } else if shortcuts == CGEventFlags::MaskCommand {
-            Modifiers::Command
-        } else {
-            Modifiers::Other
-        }
+        let mut result = Modifiers::NONE;
+        result.set(
+            Modifiers::COMMAND,
+            flags.contains(CGEventFlags::MaskCommand),
+        );
+        result.set(Modifiers::SHIFT, flags.contains(CGEventFlags::MaskShift));
+        result.set(
+            Modifiers::CONTROL,
+            flags.contains(CGEventFlags::MaskControl),
+        );
+        result.set(
+            Modifiers::OPTION,
+            flags.contains(CGEventFlags::MaskAlternate),
+        );
+        result.set(Modifiers::FN, flags.contains(CGEventFlags::MaskSecondaryFn));
+        result
     }
 
-    unsafe extern "C-unwind" fn filter(
+    unsafe extern "C-unwind" fn filter<C: Copy>(
         proxy: CGEventTapProxy,
         kind: CGEventType,
         event: NonNull<CGEvent>,
         user_info: *mut c_void,
     ) -> *mut CGEvent {
         // SAFETY: `install` passes a live Context on this run-loop thread.
-        let context = unsafe { &*user_info.cast::<Context>() };
+        let context = unsafe { &*user_info.cast::<Context<C>>() };
         let Ok(mut bindings) = context.bindings.try_borrow_mut() else {
             return event.as_ptr();
         };
@@ -278,7 +354,7 @@ mod native {
                 return event.as_ptr();
             }
             CGEventType::TapDisabledByTimeout => {
-                if bindings.mode == Mode::Disabled {
+                if bindings.mode.is_none() {
                     return event.as_ptr();
                 }
                 bindings.recover(caps_lock_on(), |code| {
@@ -302,24 +378,19 @@ mod native {
         let Some(code) = u16::try_from(code).ok().and_then(KeyCode::from_raw) else {
             return event.as_ptr();
         };
-        let consumed = if kind == CGEventType::FlagsChanged {
-            if code != KeyCode::CapsLock {
-                return event.as_ptr();
-            }
-            let flags = CGEvent::flags(input);
-            let replace = bindings.caps_lock_changed(
-                flags.contains(CGEventFlags::MaskAlphaShift),
-                modifiers(flags),
-            );
-            drop(bindings);
-            replace && post_escape(proxy)
-        } else if kind == CGEventType::KeyUp {
+        let consumed = if kind == CGEventType::KeyUp {
             bindings.key_up(code)
         } else {
-            let modifiers = modifiers(CGEvent::flags(input));
-            let repeat =
-                CGEvent::integer_value_field(input, CGEventField::KeyboardEventAutorepeat) != 0;
-            bindings.key_down(code, modifiers, repeat)
+            let flags = CGEvent::flags(input);
+            if kind == CGEventType::FlagsChanged
+                && (code != KeyCode::CapsLock
+                    || !bindings.caps_lock_changed(flags.contains(CGEventFlags::MaskAlphaShift)))
+            {
+                return event.as_ptr();
+            }
+            let repeat = kind == CGEventType::KeyDown
+                && CGEvent::integer_value_field(input, CGEventField::KeyboardEventAutorepeat) != 0;
+            bindings.key_down(code, modifiers(flags), repeat, |key| post_key(proxy, key))
         };
 
         if consumed {
@@ -329,8 +400,8 @@ mod native {
         }
     }
 
-    fn post_escape(proxy: CGEventTapProxy) -> bool {
-        let key = KeyCode::Escape.raw();
+    fn post_key(proxy: CGEventTapProxy, key: KeyCode) -> bool {
+        let key = key.raw();
         let (Some(down), Some(up)) = (
             CGEvent::new_keyboard_event(None, key, true),
             CGEvent::new_keyboard_event(None, key, false),
@@ -352,113 +423,159 @@ mod native {
 mod tests {
     use std::sync::mpsc;
 
-    use super::{Bindings, HotkeyCommand, Modifiers};
-    use crate::KeyCode;
+    use super::{Action, Binding, Bindings, HotkeyEvent, Modifiers};
+    use crate::KeyCode::{self, AnsiH, AnsiL, AnsiR, CapsLock, Escape, UpArrow};
 
-    fn setup() -> (Bindings, mpsc::Receiver<HotkeyCommand>) {
+    fn setup() -> (Bindings<char>, mpsc::Receiver<HotkeyEvent<char>>) {
         let (tx, rx) = mpsc::channel();
-        (Bindings::new(tx, false), rx)
+        let rules = [
+            Binding::new(false, Modifiers::COMMAND, AnsiR, Action::SetMode(true)),
+            Binding::new(true, Modifiers::NONE, AnsiH, Action::Send('h')),
+            Binding::new(true, Modifiers::NONE, AnsiL, Action::Send('l')),
+            Binding::new(true, Modifiers::NONE, Escape, Action::SetMode(false)),
+            Binding::new(false, Modifiers::NONE, CapsLock, Action::Press(Escape)),
+        ];
+        (Bindings::new(rules, tx, false), rx)
+    }
+
+    fn no_post(key: KeyCode) -> bool {
+        panic!("unexpected synthetic key: {key:?}")
     }
 
     #[test]
-    fn only_exact_shortcuts_are_consumed() {
-        let (mut bindings, rx) = setup();
-        for modifiers in [Modifiers::None, Modifiers::Other] {
-            assert!(!bindings.key_down(KeyCode::AnsiR, modifiers, false));
-            assert!(!bindings.key_up(KeyCode::AnsiR));
-        }
-        assert!(bindings.key_down(KeyCode::AnsiR, Modifiers::Command, false));
-        for key in [KeyCode::AnsiH, KeyCode::AnsiL, KeyCode::Escape] {
-            for modifiers in [Modifiers::Command, Modifiers::Other] {
-                assert!(!bindings.key_down(key, modifiers, false));
-                assert!(!bindings.key_up(key));
-            }
-        }
-        assert!(!bindings.key_down(KeyCode::UpArrow, Modifiers::None, false));
-        assert!(!bindings.key_up(KeyCode::UpArrow));
-        assert!(bindings.key_down(KeyCode::AnsiL, Modifiers::None, false));
-        assert_eq!(rx.try_recv(), Ok(HotkeyCommand::ResizeRight));
+    fn custom_chord_uses_the_first_exact_match() {
+        let (tx, rx) = mpsc::channel();
+        let chord = Modifiers::CONTROL | Modifiers::OPTION;
+        let rules = [
+            Binding::new((), chord, UpArrow, Action::Send(42)),
+            Binding::new((), chord, UpArrow, Action::Send(99)),
+        ];
+        let mut b = Bindings::new(rules, tx, false);
+        assert!(!b.key_down(AnsiR, Modifiers::COMMAND, false, no_post));
+        assert!(!b.key_down(UpArrow, Modifiers::CONTROL, false, no_post));
+        assert!(!b.key_down(UpArrow, chord | Modifiers::SHIFT, false, no_post));
+        assert!(b.key_down(UpArrow, chord, false, no_post));
+        assert!(b.key_down(UpArrow, Modifiers::NONE, true, no_post));
+        assert!(b.key_up(UpArrow));
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::Command(42)));
         assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
     }
 
     #[test]
-    fn consumed_keys_keep_their_release_even_after_leaving_resize_mode() {
-        let (mut bindings, rx) = setup();
-        assert!(bindings.key_down(KeyCode::AnsiR, Modifiers::Command, false));
-        assert!(bindings.key_down(KeyCode::AnsiH, Modifiers::None, false));
-        assert!(bindings.key_down(KeyCode::Escape, Modifiers::None, false));
-        assert!(bindings.key_down(KeyCode::AnsiH, Modifiers::Other, true));
-        for key in [KeyCode::AnsiR, KeyCode::AnsiH, KeyCode::Escape] {
-            assert!(bindings.key_up(key));
-            assert!(!bindings.key_up(key));
+    fn empty_configuration_passes_keys_and_caps_lock_through() {
+        let (tx, _rx) = mpsc::channel();
+        let mut b = Bindings::<()>::new::<()>([], tx, false);
+        assert!(!b.key_down(AnsiR, Modifiers::COMMAND, false, no_post));
+        assert!(!b.key_up(AnsiR));
+        assert!(!b.key_down(CapsLock, Modifiers::NONE, false, no_post));
+    }
+
+    #[test]
+    fn modified_keys_do_not_activate_plain_bindings() {
+        let (mut b, rx) = setup();
+        assert!(!b.key_down(AnsiR, Modifiers::COMMAND | Modifiers::SHIFT, false, no_post));
+        assert!(!b.key_down(AnsiH, Modifiers::NONE, false, no_post));
+        assert!(b.key_down(AnsiR, Modifiers::COMMAND, false, no_post));
+        for key in [AnsiH, AnsiL, Escape] {
+            assert!(!b.key_down(key, Modifiers::COMMAND, false, no_post));
+            assert!(!b.key_up(key));
         }
-        assert_eq!(rx.try_recv(), Ok(HotkeyCommand::ResizeLeft));
+        assert!(b.key_down(AnsiL, Modifiers::NONE, false, no_post));
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::Command('l')));
+    }
+
+    #[test]
+    fn consumed_keys_keep_their_release_after_a_mode_change() {
+        let (mut b, rx) = setup();
+        assert!(b.key_down(AnsiR, Modifiers::COMMAND, false, no_post));
+        assert!(b.key_down(AnsiH, Modifiers::NONE, false, no_post));
+        assert!(b.key_down(Escape, Modifiers::NONE, false, no_post));
+        assert!(b.key_down(AnsiH, Modifiers::SHIFT, true, no_post));
+        for key in [AnsiR, AnsiH, Escape] {
+            assert!(b.key_up(key));
+            assert!(!b.key_up(key));
+        }
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::Command('h')));
         assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
-        assert!(!bindings.key_down(KeyCode::AnsiH, Modifiers::None, false));
+        assert!(!b.key_down(AnsiH, Modifiers::NONE, false, no_post));
     }
 
     #[test]
     fn fresh_press_recovers_from_a_missed_release() {
-        let (mut bindings, _rx) = setup();
-        assert!(bindings.key_down(KeyCode::AnsiR, Modifiers::Command, false));
-        assert!(bindings.key_down(KeyCode::AnsiH, Modifiers::None, false));
-        bindings.cancel_resize();
-        assert!(!bindings.key_down(KeyCode::AnsiH, Modifiers::None, false));
-        assert!(!bindings.key_down(KeyCode::AnsiH, Modifiers::None, true));
-        assert!(!bindings.key_up(KeyCode::AnsiH));
+        let (mut b, _rx) = setup();
+        assert!(b.key_down(AnsiR, Modifiers::COMMAND, false, no_post));
+        assert!(b.key_down(AnsiH, Modifiers::NONE, false, no_post));
+        b.reset_mode();
+        assert!(!b.key_down(AnsiH, Modifiers::NONE, false, no_post));
+        assert!(!b.key_down(AnsiH, Modifiers::NONE, true, no_post));
+        assert!(!b.key_up(AnsiH));
     }
 
     #[test]
     fn disconnect_passes_new_presses_but_finishes_consumed_keys() {
-        let (mut bindings, rx) = setup();
-        assert!(!bindings.key_down(KeyCode::AnsiL, Modifiers::None, false));
-        assert!(bindings.key_down(KeyCode::AnsiR, Modifiers::Command, false));
-        assert!(!bindings.key_down(KeyCode::AnsiL, Modifiers::None, true));
-        assert!(!bindings.key_up(KeyCode::AnsiL));
+        let (mut b, rx) = setup();
+        assert!(!b.key_down(AnsiL, Modifiers::NONE, false, no_post));
+        assert!(b.key_down(AnsiR, Modifiers::COMMAND, false, no_post));
+        assert!(!b.key_down(AnsiL, Modifiers::NONE, true, no_post));
+        assert!(!b.key_up(AnsiL));
         drop(rx);
-        assert!(!bindings.key_down(KeyCode::AnsiL, Modifiers::None, false));
-        assert!(!bindings.key_up(KeyCode::AnsiL));
-        assert!(bindings.key_up(KeyCode::AnsiR));
-        bindings.cancel_resize();
-        assert!(!bindings.key_down(KeyCode::Escape, Modifiers::None, false));
-        assert!(!bindings.key_down(KeyCode::AnsiR, Modifiers::Command, false));
-        assert!(!bindings.caps_lock_changed(true, Modifiers::None));
+        assert!(!b.key_down(AnsiL, Modifiers::NONE, false, no_post));
+        assert!(!b.key_up(AnsiL));
+        assert!(b.key_up(AnsiR));
+        b.reset_mode();
+        assert!(!b.key_down(Escape, Modifiers::NONE, false, no_post));
+        assert!(!b.key_down(AnsiR, Modifiers::COMMAND, false, no_post));
+        assert!(!b.key_down(CapsLock, Modifiers::NONE, false, no_post));
     }
 
     #[test]
-    fn recovery_keeps_only_held_keys_and_resets_resize_and_caps_state() {
-        let (mut bindings, _rx) = setup();
-        assert!(bindings.key_down(KeyCode::AnsiR, Modifiers::Command, false));
-        assert!(bindings.key_down(KeyCode::AnsiH, Modifiers::None, false));
-        bindings.recover(true, |code| code == KeyCode::AnsiH.raw());
-        assert!(!bindings.key_up(KeyCode::AnsiR));
-        assert!(bindings.key_down(KeyCode::AnsiH, Modifiers::None, true));
-        assert!(bindings.key_up(KeyCode::AnsiH));
-        assert!(!bindings.key_down(KeyCode::AnsiL, Modifiers::None, false));
-        assert!(!bindings.caps_lock_changed(true, Modifiers::None));
+    fn recovery_keeps_only_held_keys_and_resets_mode_and_caps_state() {
+        let (mut b, _rx) = setup();
+        assert!(b.key_down(AnsiR, Modifiers::COMMAND, false, no_post));
+        assert!(b.key_down(AnsiH, Modifiers::NONE, false, no_post));
+        b.recover(true, |code| code == AnsiH.raw());
+        assert!(!b.key_up(AnsiR));
+        assert!(b.key_down(AnsiH, Modifiers::NONE, true, no_post));
+        assert!(b.key_up(AnsiH));
+        assert!(!b.key_down(AnsiL, Modifiers::NONE, false, no_post));
+        assert!(!b.caps_lock_changed(true));
     }
 
     #[test]
     fn disabling_notifies_once_and_does_not_restart() {
-        let (mut bindings, rx) = setup();
-        bindings.disable();
-        bindings.disable();
-        assert_eq!(rx.try_recv(), Ok(HotkeyCommand::TapDisabled));
+        let (mut b, rx) = setup();
+        b.disable();
+        b.disable();
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::TapDisabled));
         assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
-        assert!(!bindings.key_down(KeyCode::AnsiR, Modifiers::Command, false));
+        assert!(!b.key_down(AnsiR, Modifiers::COMMAND, false, no_post));
     }
 
     #[test]
-    fn caps_lock_only_replaces_plain_latch_changes_in_normal_mode() {
-        let (mut bindings, _rx) = setup();
-        assert!(bindings.caps_lock_changed(true, Modifiers::None));
-        assert!(!bindings.caps_lock_changed(true, Modifiers::None));
-        assert!(!bindings.caps_lock_changed(false, Modifiers::Command));
-        assert!(!bindings.caps_lock_changed(false, Modifiers::None));
-        assert!(bindings.key_down(KeyCode::AnsiR, Modifiers::Command, false));
-        assert!(!bindings.caps_lock_changed(true, Modifiers::None));
-        assert!(bindings.key_down(KeyCode::Escape, Modifiers::None, false));
-        assert!(!bindings.caps_lock_changed(true, Modifiers::None));
-        assert!(bindings.caps_lock_changed(false, Modifiers::None));
+    fn caps_lock_matches_only_the_configured_mode_and_modifiers() {
+        let (mut b, _rx) = setup();
+        assert!(b.caps_lock_changed(true));
+        assert!(b.key_down(CapsLock, Modifiers::NONE, false, |key| key == Escape));
+        assert!(!b.caps_lock_changed(true));
+        assert!(b.caps_lock_changed(false));
+        assert!(!b.key_down(CapsLock, Modifiers::COMMAND, false, no_post));
+        assert!(b.key_down(AnsiR, Modifiers::COMMAND, false, no_post));
+        assert!(!b.key_down(CapsLock, Modifiers::NONE, false, no_post));
+    }
+
+    #[test]
+    fn failed_synthetic_press_passes_the_original_key_pair_through() {
+        let (tx, _rx) = mpsc::channel();
+        let rules = [Binding::new(
+            (),
+            Modifiers::NONE,
+            AnsiH,
+            Action::Press(AnsiL),
+        )];
+        let mut b = Bindings::<()>::new(rules, tx, false);
+        assert!(!b.key_down(AnsiH, Modifiers::NONE, false, |_| false));
+        assert!(!b.key_up(AnsiH));
+        assert!(b.key_down(AnsiH, Modifiers::NONE, false, |key| key == AnsiL));
+        assert!(b.key_up(AnsiH));
     }
 }

@@ -9,13 +9,11 @@ mod planned_dependencies {
     use objc2_foundation as _;
 }
 
-#[cfg(any(target_os = "macos", test))]
 mod hotkey;
 #[path = "hotkeys/keycode_map.rs"]
 mod keycode_map;
 
-#[cfg(any(target_os = "macos", test))]
-pub use hotkey::HotkeyCommand;
+pub use hotkey::{Action, Binding, HotkeyEvent, Modifiers};
 #[cfg(target_os = "macos")]
 pub use hotkey::{HotkeyTap, HotkeyTapError};
 pub use keycode_map::KeyCode;

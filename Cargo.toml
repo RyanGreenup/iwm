@@ -16,9 +16,11 @@ publish = false
 [workspace.dependencies]
 # Workspace crates
 iwm = { path = "crates/iwm" }
+macos_desktop = { path = "crates/unsafe_macos_desktop" }
 workspace_checks = { path = "crates/workspace_checks" }
 
 # External crates
+bitflags = "2.13.2"
 clap = { version = "4.6.9", features = ["derive", "env"] }
 clap_complete = "4.6.12"
 objc2 = "0.6.5"

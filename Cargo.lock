@@ -220,6 +220,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 name = "iwm"
 version = "0.1.0"
 dependencies = [
+ "macos_desktop",
  "serde",
  "serde_json",
  "workspace_checks",
@@ -241,6 +242,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 name = "macos_desktop"
 version = "0.1.0"
 dependencies = [
+ "bitflags",
  "objc2",
  "objc2-app-kit",
  "objc2-application-services",
