@@ -12,6 +12,9 @@ macro_rules! keycodes {
             $($(#[$attr])* $key = $code,)*
         }
 
+        // The hotkey handler indexes a u128 by virtual keycode.
+        const _: () = { $(assert!($code < u128::BITS);)* };
+
         impl KeyCode {
             /// Return the macOS virtual keycode.
             #[must_use]

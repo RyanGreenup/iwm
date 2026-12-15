@@ -6,7 +6,6 @@
 mod planned_dependencies {
     use objc2 as _;
     use objc2_app_kit as _;
-    use objc2_application_services as _;
     use objc2_foundation as _;
 }
 
