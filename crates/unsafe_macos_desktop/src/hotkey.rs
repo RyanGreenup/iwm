@@ -89,7 +89,6 @@ pub use native::{HotkeyTap, HotkeyTapError};
 mod native {
     use std::cell::{OnceCell, RefCell};
     use std::ffi::c_void;
-    use std::fmt;
     use std::ptr::{self, NonNull};
     use std::rc::Rc;
     use std::sync::mpsc::Sender;
@@ -101,6 +100,7 @@ mod native {
         CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID,
         CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
     };
+    use thiserror::Error;
 
     use super::{Bindings, HotkeyCommand, consumed_bit};
     use crate::KeyCode;
@@ -110,28 +110,15 @@ mod native {
         | (1 << CGEventType::FlagsChanged.0);
 
     /// Why the session event tap could not start.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
     pub enum HotkeyTapError {
+        #[error("the current thread has no Core Foundation run loop")]
         NoCurrentRunLoop,
+        #[error("could not create the keyboard event tap; check Accessibility access")]
         CreateTap,
+        #[error("could not create the keyboard event tap's run-loop source")]
         CreateRunLoopSource,
     }
-
-    impl fmt::Display for HotkeyTapError {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str(match self {
-                Self::NoCurrentRunLoop => "the current thread has no Core Foundation run loop",
-                Self::CreateTap => {
-                    "could not create the keyboard event tap; check Accessibility access"
-                }
-                Self::CreateRunLoopSource => {
-                    "could not create the keyboard event tap's run-loop source"
-                }
-            })
-        }
-    }
-
-    impl std::error::Error for HotkeyTapError {}
 
     #[derive(Debug)]
     struct Context {
