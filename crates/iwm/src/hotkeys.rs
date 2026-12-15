@@ -1,10 +1,12 @@
 //! Install and run the window manager's keyboard shortcuts.
 
+#[cfg(any(target_os = "macos", test))]
+use macos_desktop::HotkeyEvent;
 #[cfg(target_os = "macos")]
-use macos_desktop::{HotkeyEvent, HotkeyTap, HotkeyTapError, KeyCode};
+use macos_desktop::{HotkeyTap, HotkeyTapError, KeyCode};
 
 #[cfg(target_os = "macos")]
-use crate::config::Config;
+use crate::{Manager, config::Config};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Mode {
@@ -63,9 +65,8 @@ pub fn install_with_remaps(
     .install(sender)
 }
 
-/// Drive the default tap on this thread. The worker can own a desktop and a
-/// manager without blocking keyboard delivery during Accessibility requests.
-/// Returning from the worker stops the tap. Disabling the tap closes the channel.
+/// Run the default tap on this thread and execute commands on a worker.
+/// Command errors do not stop the worker. Disabling the tap ends the run.
 ///
 /// # Errors
 /// Returns an installation error if macOS cannot start the tap.
@@ -73,17 +74,58 @@ pub fn install_with_remaps(
 /// # Panics
 /// Propagates a panic from the worker.
 #[cfg(target_os = "macos")]
-pub fn run<T: Send>(
-    worker: impl FnOnce(std::sync::mpsc::Receiver<HotkeyEvent<Command>>) -> T + Send,
-) -> Result<T, HotkeyTapError> {
+pub fn run() -> Result<(), HotkeyTapError> {
     let (sender, receiver) = std::sync::mpsc::channel();
     let tap = install(sender)?;
-    Ok(std::thread::scope(|scope| {
-        let thread = scope.spawn(move || worker(receiver));
-        tap.run_while(|| !thread.is_finished());
-        drop(tap);
-        thread
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-    }))
+    let worker = std::thread::spawn(move || {
+        let mut manager = Manager::default();
+        process_events(receiver, |command| manager.execute(command));
+    });
+    tap.run_while(|| !worker.is_finished());
+    drop(tap);
+    worker
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn process_events<E: std::fmt::Display>(
+    events: impl IntoIterator<Item = HotkeyEvent<Command>>,
+    mut execute: impl FnMut(Command) -> Result<(), E>,
+) {
+    for event in events {
+        match event {
+            HotkeyEvent::Command(command) => {
+                if let Err(error) = execute(command) {
+                    eprintln!("{error}");
+                }
+            }
+            HotkeyEvent::TapDisabled => {
+                eprintln!("Keyboard tap disabled");
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_continues_after_an_error_but_stops_when_disabled() {
+        let events = [
+            HotkeyEvent::Command(Command::ResizeLeft),
+            HotkeyEvent::Command(Command::ResizeRight),
+            HotkeyEvent::TapDisabled,
+            HotkeyEvent::Command(Command::ResizeLeft),
+        ];
+        let mut commands = Vec::new();
+        process_events(events, |command| {
+            commands.push(command);
+            Err("window closed")
+        });
+        assert_eq!(commands, [Command::ResizeLeft, Command::ResizeRight]);
+    }
 }

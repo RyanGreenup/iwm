@@ -4,6 +4,11 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use macos_desktop::{Application, Snapshot, Window, WindowId};
+#[cfg(target_os = "macos")]
+use macos_desktop::{Desktop, WindowAction, WindowError};
+
+#[cfg(any(target_os = "macos", test))]
+use crate::hotkeys::Command;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct WorkspaceId(pub String);
@@ -42,6 +47,14 @@ pub struct Manager {
     pub windows: HashMap<WindowId, ManagedWindow>,
     focus_history: Vec<WindowId>,
     focused: Option<WindowId>,
+    #[cfg(target_os = "macos")]
+    desktop: Desktop,
+}
+
+impl Default for Manager {
+    fn default() -> Self {
+        Self::new(WorkspaceId("1".into()))
+    }
 }
 
 impl Manager {
@@ -56,6 +69,8 @@ impl Manager {
             windows: HashMap::new(),
             focus_history: Vec::new(),
             focused: None,
+            #[cfg(target_os = "macos")]
+            desktop: Desktop::default(),
         }
     }
 
@@ -73,12 +88,47 @@ impl Manager {
     /// # Errors
     /// If Accessibility access is denied, the last snapshot stays intact.
     #[cfg(target_os = "macos")]
-    pub fn refresh(
-        &mut self,
-        desktop: &mut macos_desktop::Desktop,
-    ) -> Result<(), macos_desktop::WindowError> {
-        self.update(desktop.snapshot()?);
+    pub fn refresh(&mut self) -> Result<(), WindowError> {
+        let snapshot = self.desktop.snapshot()?;
+        self.update(snapshot);
         Ok(())
+    }
+
+    /// Move the focused window's right edge by 20 points per key press.
+    ///
+    /// # Errors
+    /// Returns an error if the focused window is unavailable or rejects the resize.
+    #[cfg(target_os = "macos")]
+    pub fn execute(&mut self, command: Command) -> Result<(), WindowError> {
+        if let Some(id) = self.focused
+            && let Some(frame) = self.desktop.focused_frame(id)?
+            && let Some(managed) = self.windows.get_mut(&id)
+        {
+            if managed.window.frame != Some(frame) {
+                managed.window.frame = Some(frame);
+                managed.window.quartz = None;
+                managed.updated_at = Instant::now();
+            }
+        } else {
+            self.refresh()?;
+        }
+        let (id, width, height) = self
+            .resize_target(command)
+            .ok_or(WindowError::NoFocusedFrame)?;
+        self.desktop
+            .perform(id, WindowAction::Resize { width, height })
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn resize_target(&self, command: Command) -> Option<(WindowId, f64, f64)> {
+        const STEP: f64 = 20.0;
+        let window = &self.focused()?.window;
+        let frame = window.frame?;
+        let width = match command {
+            Command::ResizeLeft => (frame.width - STEP).max(1.0),
+            Command::ResizeRight => frame.width + STEP,
+        };
+        Some((window.id, width, frame.height))
     }
 
     pub fn update(&mut self, snapshot: Snapshot) {
@@ -145,6 +195,31 @@ mod tests {
             focused: Some(focused),
             ..Window::default()
         }
+    }
+
+    #[test]
+    fn resize_uses_current_focus_and_keeps_height_and_positive_width() {
+        let mut manager = Manager::default();
+        let mut focused = window(2, true);
+        focused.frame = Some(macos_desktop::Rect {
+            width: 10.0,
+            height: 400.0,
+            ..macos_desktop::Rect::default()
+        });
+        manager.update(Snapshot {
+            windows: vec![window(1, false), focused],
+            ..Snapshot::default()
+        });
+        let left = manager.resize_target(Command::ResizeLeft).unwrap();
+        let right = manager.resize_target(Command::ResizeRight).unwrap();
+        assert_eq!(left, (WindowId(2), 1.0, 400.0));
+        assert_eq!(right, (WindowId(2), 30.0, 400.0));
+
+        manager.update(Snapshot {
+            unavailable: vec![WindowId(2)],
+            ..Snapshot::default()
+        });
+        assert!(manager.resize_target(Command::ResizeLeft).is_none());
     }
 
     #[test]
