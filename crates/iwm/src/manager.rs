@@ -38,6 +38,9 @@ pub struct Manager {
     pub window_state: HashMap<WindowId, WindowState>,
     focus_history: Vec<WindowId>,
     focused: Option<WindowId>,
+    /// Print acquisition time to stderr, excluding manager updates and window actions.
+    #[cfg(target_os = "macos")]
+    pub log_snapshot_timing: bool,
     #[cfg(target_os = "macos")]
     desktop: Desktop,
 }
@@ -61,6 +64,8 @@ impl Manager {
             window_state: HashMap::new(),
             focus_history: Vec::new(),
             focused: None,
+            #[cfg(target_os = "macos")]
+            log_snapshot_timing: false,
             #[cfg(target_os = "macos")]
             desktop: Desktop::default(),
         }
@@ -88,7 +93,11 @@ impl Manager {
     /// If Accessibility access is denied, the last snapshot stays intact.
     #[cfg(target_os = "macos")]
     pub fn refresh(&mut self) -> Result<(), WindowError> {
-        let snapshot = self.desktop.snapshot()?;
+        let snapshot = if self.log_snapshot_timing {
+            timed_snapshot(std::io::stderr(), || self.desktop.snapshot())
+        } else {
+            self.desktop.snapshot()
+        }?;
         self.update(snapshot);
         Ok(())
     }
@@ -172,6 +181,28 @@ impl Manager {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn timed_snapshot<E>(
+    mut output: impl std::io::Write,
+    capture: impl FnOnce() -> Result<Snapshot, E>,
+) -> Result<Snapshot, E> {
+    let start = Instant::now();
+    let result = capture();
+    let ms = start.elapsed().as_secs_f64() * 1000.0;
+    // A closed log stream must not interrupt hotkey handling.
+    let _ = match &result {
+        Ok(snapshot) => writeln!(
+            output,
+            "iwm snapshot duration_ms={ms:.3} apps={} windows={} unavailable={}",
+            snapshot.applications.len(),
+            snapshot.windows.len(),
+            snapshot.unavailable.len(),
+        ),
+        Err(_) => writeln!(output, "iwm snapshot duration_ms={ms:.3} status=error"),
+    };
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,6 +212,41 @@ mod tests {
             id: WindowId(id),
             focused: Some(focused),
             ..macos_desktop::Window::default()
+        }
+    }
+
+    #[test]
+    fn snapshot_timings_cover_repeats_and_errors_without_logging_titles() {
+        let mut output = Vec::new();
+        for _ in 0..3 {
+            let mut focused = window(1, true);
+            focused.title = Some("private document".into());
+            timed_snapshot(&mut output, || {
+                Ok::<_, ()>(Snapshot {
+                    windows: vec![focused],
+                    unavailable: vec![WindowId(2)],
+                    ..Snapshot::default()
+                })
+            })
+            .unwrap();
+        }
+        let error = timed_snapshot(&mut output, || Err("denied")).unwrap_err();
+        assert_eq!(error, "denied");
+        let log = String::from_utf8(output).unwrap();
+        assert!(!log.contains("private document"));
+        assert_eq!(log.lines().count(), 4);
+        for (index, line) in log.lines().enumerate() {
+            let (duration, details) = line
+                .strip_prefix("iwm snapshot duration_ms=")
+                .unwrap()
+                .split_once(' ')
+                .unwrap();
+            assert!(duration.parse::<f64>().unwrap() >= 0.0);
+            if index < 3 {
+                assert_eq!(details, "apps=0 windows=1 unavailable=1");
+            } else {
+                assert_eq!(details, "status=error");
+            }
         }
     }
 

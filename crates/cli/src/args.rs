@@ -18,7 +18,7 @@ pub(crate) struct Cli {
     #[arg(short = 'C', long = "git-dir", global = true)]
     pub(crate) git_dir: bool,
 
-    /// Increase verbosity (-v, -vv, -vvv)
+    /// Print snapshot timings to stderr while running the window manager
     #[arg(short, long, action = ArgAction::Count, global = true)]
     pub(crate) verbose: u8,
 
@@ -42,6 +42,8 @@ pub(crate) enum Format {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
+    /// Run the macOS window manager with the default hotkeys
+    Run,
     /// Add two numbers
     Add {
         /// First number

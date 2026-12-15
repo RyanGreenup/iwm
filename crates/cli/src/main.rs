@@ -16,8 +16,12 @@ use crate::args::{Cli, Command, Format};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let cli = Cli::parse();
-    let _ = (cli.git_dir, cli.verbose, cli.token);
+    let _ = (cli.git_dir, cli.token);
     match cli.command {
+        #[cfg(target_os = "macos")]
+        Command::Run => iwm::hotkeys::run_with_snapshot_timing(cli.verbose > 0)?,
+        #[cfg(not(target_os = "macos"))]
+        Command::Run => return Err("iwm run requires macOS".into()),
         Command::Add { a, b } => {
             let sum = add(a, b);
             match cli.format {

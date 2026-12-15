@@ -79,10 +79,23 @@ pub fn install_with_remaps(
 /// Propagates a panic from the worker.
 #[cfg(target_os = "macos")]
 pub fn run() -> Result<(), HotkeyTapError> {
+    run_with_snapshot_timing(false)
+}
+
+/// Run the default hotkeys and optionally log each snapshot duration to stderr.
+///
+/// # Errors
+/// Returns an installation error if macOS cannot start the tap.
+///
+/// # Panics
+/// Propagates a panic from the worker.
+#[cfg(target_os = "macos")]
+pub fn run_with_snapshot_timing(enabled: bool) -> Result<(), HotkeyTapError> {
     let (sender, receiver) = std::sync::mpsc::channel();
     let tap = install(sender)?;
     let worker = std::thread::spawn(move || {
         let mut manager = Manager::default();
+        manager.log_snapshot_timing = enabled;
         process_events(receiver, |command| manager.execute(command));
     });
     tap.run_while(|| !worker.is_finished());
