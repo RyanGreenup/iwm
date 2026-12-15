@@ -112,17 +112,6 @@ pub(crate) fn windows(pid: i32) -> Result<(Vec<Element>, Option<Element>), AXErr
     Ok((windows, focused.0.and_then(|v| v.downcast().ok())))
 }
 
-pub(crate) fn focused_frame(pid: i32, expected: &AXUIElement) -> Result<Option<Rect>, AXError> {
-    // SAFETY: The PID comes from the frontmost application, as in `windows`.
-    let app = unsafe { AXUIElement::new_application(pid) };
-    let [focused] = read(&app, [ns_string!("AXFocusedWindow")])?;
-    if focused.get::<AXUIElement>() != Some(expected) {
-        return Ok(None);
-    }
-    let [position, size] = read(expected, [ns_string!("AXPosition"), ns_string!("AXSize")])?;
-    Ok(frame(&position, &size))
-}
-
 fn frame(position: &Value, size: &Value) -> Option<Rect> {
     let mut point = CGPoint::ZERO;
     let mut dimensions = CGSize::ZERO;

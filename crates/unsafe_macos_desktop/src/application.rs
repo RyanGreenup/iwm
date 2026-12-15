@@ -7,7 +7,7 @@ use objc2_core_foundation::CFRetained;
 use thiserror::Error;
 
 use crate::{
-    Application, Rect, Snapshot, WindowId, WindowInterface, accessibility, quartz_windows,
+    Application, Snapshot, WindowAction, WindowId, WindowInterface, accessibility, quartz_windows,
 };
 
 #[derive(Debug, Error)]
@@ -151,29 +151,6 @@ impl Desktop {
             .ok_or(WindowError::UnknownWindow(id))
     }
 
-    /// Read the current frame only if the tracked window still has focus.
-    /// This avoids a desktop scan on each key repeat.
-    ///
-    /// # Errors
-    /// Returns an error if Accessibility cannot query the frontmost app.
-    pub fn focused_frame(&self, id: WindowId) -> Result<Option<Rect>, WindowError> {
-        let Some(window) = self.tracked.iter().find(|w| w.id == id) else {
-            return Ok(None);
-        };
-        autoreleasepool(|_| {
-            let Some(app) = NSWorkspace::sharedWorkspace().frontmostApplication() else {
-                return Ok(None);
-            };
-            if app != window.app {
-                return Ok(None);
-            }
-            Ok(accessibility::focused_frame(
-                app.processIdentifier(),
-                &window.element,
-            )?)
-        })
-    }
-
     /// Inspect the attributes and actions advertised by a specific window.
     ///
     /// # Errors
@@ -189,17 +166,6 @@ impl Desktop {
     pub fn perform(&self, id: WindowId, action: WindowAction) -> Result<(), WindowError> {
         Ok(accessibility::perform(self.element(id)?, action)?)
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum WindowAction {
-    Move { x: f64, y: f64 },
-    Resize { width: f64, height: f64 },
-    Minimize(bool),
-    Raise,
-    Close,
-    Zoom,
-    ToggleFullscreen,
 }
 
 impl Application {

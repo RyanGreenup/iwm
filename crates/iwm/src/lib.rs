@@ -12,7 +12,11 @@ mod domain;
 pub mod hotkeys;
 mod manager;
 mod service;
+mod window;
+mod window_state;
 
 pub use crate::domain::Sum;
-pub use crate::manager::{Layout, ManagedWindow, Manager, Workspace, WorkspaceId};
+pub use crate::manager::{Layout, Manager, Workspace, WorkspaceId};
 pub use crate::service::add;
+pub use crate::window::Window;
+pub use crate::window_state::WindowState;

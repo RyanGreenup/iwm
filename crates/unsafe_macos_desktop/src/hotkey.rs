@@ -32,25 +32,9 @@ bitflags::bitflags! {
 
 /// What to do instead of delivering a matching key press.
 ///
-/// Actions are distinct from commands:
-///
-/// - Commands
-///   - Are owned by the compositor (e.g. Quartz in MacOS), Send dispatches a command than [`execute_action_for_command`] maps to a method of the manager.
-/// - Actions
-///   - Are concepts introduced by this codebase (e.g. Keymap modes), an enum variant can maps a keybinding to the action.
-///     
-/// So the flow is:
-///
-/// 1. Keybindings
-///    - Config resolves to either (defined in the rules var of [`Bindings::new`]):
-///      1. Action
-///         - [`Bindings::perform`] implements the logic
-///      2. Command
-///         - [`Manager::execute`] calls [`Manager::execute_action_for_command`]
-///           - Maps the command to a method
-///           - Calls the method
-///      
-/// 2.
+/// The tap handles mode changes and synthetic key presses locally.
+/// [`Action::Send`] forwards a command to the worker. In iwm, the worker
+/// takes a desktop snapshot before the manager chooses a window action.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, schemars::JsonSchema)]
 pub enum Action<M, C> {
     SetMode(M),

@@ -6,6 +6,17 @@ use std::path::PathBuf;
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct WindowId(pub u64);
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WindowAction {
+    Move { x: f64, y: f64 },
+    Resize { width: f64, height: f64 },
+    Minimize(bool),
+    Raise,
+    Close,
+    Zoom,
+    ToggleFullscreen,
+}
+
 /// Global points, measured from the top left of the primary display.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {

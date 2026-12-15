@@ -18,7 +18,7 @@ mod window;
 #[cfg(target_os = "macos")]
 pub use accessibility::WindowInterface;
 #[cfg(target_os = "macos")]
-pub use application::{Desktop, WindowAction, WindowError};
+pub use application::{Desktop, WindowError};
 
 pub use hotkey::{Action, Binding, HotkeyEvent, Modifiers};
 #[cfg(target_os = "macos")]
@@ -27,7 +27,9 @@ pub use keycode_map::KeyCode;
 #[cfg(target_os = "macos")]
 pub use quartz::{cursor_position, quartz_windows};
 pub use remap::validate_remaps;
-pub use window::{Application, QuartzWindow, Rect, Snapshot, Window, WindowCapabilities, WindowId};
+pub use window::{
+    Application, QuartzWindow, Rect, Snapshot, Window, WindowAction, WindowCapabilities, WindowId,
+};
 
 pub fn add(left: u64, right: u64) -> u64 {
     left + right
