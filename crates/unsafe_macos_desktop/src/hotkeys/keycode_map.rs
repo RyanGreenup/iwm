@@ -3,6 +3,9 @@
 //! `Ansi*` names describe positions on a US keyboard, not the characters
 //! produced by the active layout. These are macOS codes, not USB HID usages.
 
+// The tap indexes held keys by virtual keycode.
+pub(crate) const KEY_SLOTS: usize = 128;
+
 macro_rules! keycodes {
     ($($(#[$attr:meta])* $key:ident = $code:literal,)*) => {
         /// A physical key recognized by the macOS SDK.
@@ -12,8 +15,7 @@ macro_rules! keycodes {
             $($(#[$attr])* $key = $code,)*
         }
 
-        // The hotkey handler indexes a u128 by virtual keycode.
-        const _: () = { $(assert!($code < u128::BITS);)* };
+        const _: () = { $(assert!($code < KEY_SLOTS);)* };
 
         impl KeyCode {
             /// Return the macOS virtual keycode.

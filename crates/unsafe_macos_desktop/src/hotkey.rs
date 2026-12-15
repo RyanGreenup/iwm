@@ -2,6 +2,8 @@
 use std::sync::mpsc::Sender;
 
 use crate::KeyCode;
+#[cfg(any(target_os = "macos", test))]
+use crate::keycode_map::KEY_SLOTS;
 
 /// A message from the keyboard tap.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -40,6 +42,7 @@ pub struct Binding<M, C> {
     pub modifiers: Modifiers,
     pub key: KeyCode,
     pub action: Action<M, C>,
+    pub repeat: bool,
 }
 
 impl<M, C> Binding<M, C> {
@@ -50,8 +53,27 @@ impl<M, C> Binding<M, C> {
             modifiers,
             key,
             action,
+            repeat: false,
         }
     }
+
+    /// Repeat [`Action::Send`] or [`Action::Press`] at the macOS keyboard repeat rate.
+    /// Mode switches and Caps Lock changes always run once.
+    /// A mode change or a repeat with different modifiers ends repetition until release.
+    #[must_use]
+    pub const fn repeatable(mut self) -> Self {
+        self.repeat = true;
+        self
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum KeyState {
+    Passed,
+    Suppressed,
+    // Index of the original binding in the immutable rules list.
+    Repeating(usize),
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -60,7 +82,7 @@ struct Bindings<C> {
     rules: Vec<Binding<usize, C>>,
     mode: Option<usize>,
     commands: Sender<HotkeyEvent<C>>,
-    consumed: u128,
+    keys: [KeyState; KEY_SLOTS],
     caps_lock_on: bool,
 }
 
@@ -71,7 +93,7 @@ impl<C: Copy> Bindings<C> {
         commands: Sender<HotkeyEvent<C>>,
         caps_lock_on: bool,
     ) -> Self {
-        // Resolve modes once. The Quartz callback never calls consumer-defined Eq or Default.
+        // Resolve modes once so the Quartz callback never calls consumer-defined Eq or Default.
         let mut modes = vec![M::default()];
         let mut mode_id = |mode: M| {
             if let Some(id) = modes.iter().position(|m| *m == mode) {
@@ -89,14 +111,20 @@ impl<C: Copy> Bindings<C> {
                     Action::Send(command) => Action::Send(command),
                     Action::Press(key) => Action::Press(key),
                 };
-                Binding::new(mode, binding.modifiers, binding.key, action)
+                Binding {
+                    mode,
+                    modifiers: binding.modifiers,
+                    key: binding.key,
+                    action,
+                    repeat: binding.repeat,
+                }
             })
             .collect();
         Self {
             rules,
             mode: Some(0),
             commands,
-            consumed: 0,
+            keys: [KeyState::Passed; KEY_SLOTS],
             caps_lock_on,
         }
     }
@@ -108,58 +136,87 @@ impl<C: Copy> Bindings<C> {
         repeat: bool,
         post: impl FnOnce(KeyCode) -> bool,
     ) -> bool {
-        let bit = 1_u128 << key.raw();
+        let slot = usize::from(key.raw());
         if repeat {
-            return self.consumed & bit != 0;
+            let index = match self.keys[slot] {
+                KeyState::Passed => return false,
+                KeyState::Suppressed => return true,
+                KeyState::Repeating(index) => index,
+            };
+            let rule = &self.rules[index];
+            if rule.modifiers != modifiers || !self.perform(rule.action, post) {
+                self.keys[slot] = KeyState::Suppressed;
+            }
+            // Even if delivery failed, the app never saw the original press.
+            return true;
         }
         // A fresh press supersedes a release that the tap missed.
-        self.consumed &= !bit;
+        self.keys[slot] = KeyState::Passed;
 
         let Some(mode) = self.mode else {
             return false;
         };
-        let Some(rule) = self
-            .rules
-            .iter()
-            .find(|rule| rule.mode == mode && rule.key == key && rule.modifiers == modifiers)
+        let Some((index, rule)) =
+            self.rules.iter().enumerate().find(|(_, rule)| {
+                rule.mode == mode && rule.key == key && rule.modifiers == modifiers
+            })
         else {
             return false;
         };
-        match rule.action {
-            Action::SetMode(mode) => self.mode = Some(mode),
-            Action::Send(command) => {
-                if self.commands.send(HotkeyEvent::Command(command)).is_err() {
-                    self.mode = None;
-                    return false;
-                }
-            }
-            Action::Press(output) => {
-                if !post(output) {
-                    return false;
-                }
-            }
+        let repeatable = rule.repeat && !matches!(rule.action, Action::SetMode(_));
+        if !self.perform(rule.action, post) {
+            return false;
         }
         // Caps Lock changes arrive as flags, without a matching key-up.
         if key != KeyCode::CapsLock {
-            self.consumed |= bit;
+            self.keys[slot] = if repeatable {
+                KeyState::Repeating(index)
+            } else {
+                KeyState::Suppressed
+            };
         }
         true
     }
 
+    fn perform(&mut self, action: Action<usize, C>, post: impl FnOnce(KeyCode) -> bool) -> bool {
+        match action {
+            Action::SetMode(mode) => {
+                self.set_mode(Some(mode));
+                true
+            }
+            Action::Send(command) => {
+                let sent = self.commands.send(HotkeyEvent::Command(command)).is_ok();
+                if !sent {
+                    self.set_mode(None);
+                }
+                sent
+            }
+            Action::Press(output) => post(output),
+        }
+    }
+
     fn key_up(&mut self, key: KeyCode) -> bool {
-        let bit = 1_u128 << key.raw();
-        let was_consumed = self.consumed & bit != 0;
-        self.consumed &= !bit;
-        was_consumed
+        let state = &mut self.keys[usize::from(key.raw())];
+        std::mem::replace(state, KeyState::Passed) != KeyState::Passed
     }
 
     fn caps_lock_changed(&mut self, is_on: bool) -> bool {
         std::mem::replace(&mut self.caps_lock_on, is_on) != is_on
     }
 
+    fn set_mode(&mut self, mode: Option<usize>) {
+        self.mode = mode;
+        // Returning to the same mode must not restart a previous press.
+        for state in &mut self.keys {
+            if matches!(state, KeyState::Repeating(_)) {
+                *state = KeyState::Suppressed;
+            }
+        }
+    }
+
     fn reset_mode(&mut self) {
         if self.mode.is_some() {
-            self.mode = Some(0);
+            self.set_mode(Some(0));
         }
     }
 
@@ -167,16 +224,16 @@ impl<C: Copy> Bindings<C> {
         self.reset_mode();
         self.caps_lock_on = caps_lock_on;
         // Ask macOS only about keys whose down event we suppressed.
-        for code in 0..128 {
-            let bit = 1_u128 << code;
-            if self.consumed & bit != 0 && !held(code) {
-                self.consumed &= !bit;
+        for (code, state) in (0_u16..).zip(&mut self.keys) {
+            if *state != KeyState::Passed && !held(code) {
+                *state = KeyState::Passed;
             }
         }
     }
 
     fn disable(&mut self) {
-        if self.mode.take().is_some() {
+        if self.mode.is_some() {
+            self.set_mode(None);
             let _ = self.commands.send(HotkeyEvent::TapDisabled);
         }
     }
@@ -239,7 +296,8 @@ mod native {
         ///
         /// The initial mode is `M::default()`. The first exact match wins.
         /// Unmatched keys pass through. Caps Lock matches once per latch change.
-        /// The tap suppresses repeats and releases for keys it consumed.
+        /// Only [`Binding::repeatable`] actions run on system repeats.
+        /// The tap suppresses repeats and releases for every key it consumed.
         ///
         /// A synthetic key press does not change the system's Caps Lock setting.
         ///
@@ -430,8 +488,8 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let rules = [
             Binding::new(false, Modifiers::COMMAND, AnsiR, Action::SetMode(true)),
-            Binding::new(true, Modifiers::NONE, AnsiH, Action::Send('h')),
-            Binding::new(true, Modifiers::NONE, AnsiL, Action::Send('l')),
+            Binding::new(true, Modifiers::NONE, AnsiH, Action::Send('h')).repeatable(),
+            Binding::new(true, Modifiers::NONE, AnsiL, Action::Send('l')).repeatable(),
             Binding::new(true, Modifiers::NONE, Escape, Action::SetMode(false)),
             Binding::new(false, Modifiers::NONE, CapsLock, Action::Press(Escape)),
         ];
@@ -455,10 +513,88 @@ mod tests {
         assert!(!b.key_down(UpArrow, Modifiers::CONTROL, false, no_post));
         assert!(!b.key_down(UpArrow, chord | Modifiers::SHIFT, false, no_post));
         assert!(b.key_down(UpArrow, chord, false, no_post));
+        assert!(b.key_down(UpArrow, chord, true, no_post));
         assert!(b.key_down(UpArrow, Modifiers::NONE, true, no_post));
         assert!(b.key_up(UpArrow));
         assert_eq!(rx.try_recv(), Ok(HotkeyEvent::Command(42)));
         assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+
+    #[test]
+    fn holding_the_mode_switch_does_not_trigger_a_binding_in_the_new_mode() {
+        let (tx, rx) = mpsc::channel();
+        let rules = [
+            Binding::new(false, Modifiers::COMMAND, AnsiR, Action::SetMode(true)),
+            Binding::new(true, Modifiers::COMMAND, AnsiR, Action::Send(1)).repeatable(),
+        ];
+        let mut b = Bindings::new(rules, tx, false);
+        assert!(b.key_down(AnsiR, Modifiers::COMMAND, false, no_post));
+        assert!(b.key_down(AnsiR, Modifiers::COMMAND, true, no_post));
+        assert!(b.key_up(AnsiR));
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        assert!(b.key_down(AnsiR, Modifiers::COMMAND, false, no_post));
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::Command(1)));
+    }
+
+    #[test]
+    fn held_keys_repeat_independently_until_release() {
+        let (mut b, rx) = setup();
+        assert!(b.key_down(AnsiR, Modifiers::COMMAND, false, no_post));
+        assert!(b.key_down(AnsiH, Modifiers::NONE, false, no_post));
+        assert!(b.key_down(AnsiL, Modifiers::NONE, false, no_post));
+        assert!(b.key_down(AnsiH, Modifiers::NONE, true, no_post));
+        assert!(b.key_up(AnsiH));
+        assert!(!b.key_down(AnsiH, Modifiers::NONE, true, no_post));
+        assert!(b.key_down(AnsiL, Modifiers::NONE, true, no_post));
+        assert!(b.key_down(AnsiL, Modifiers::NONE, true, no_post));
+        assert!(b.key_up(AnsiL));
+        for command in ['h', 'l', 'h', 'l', 'l'] {
+            assert_eq!(rx.try_recv(), Ok(HotkeyEvent::Command(command)));
+        }
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+
+    #[test]
+    fn changed_modifiers_cannot_redirect_or_restart_a_repeat() {
+        let (tx, rx) = mpsc::channel();
+        let rules = [
+            Binding::new((), Modifiers::NONE, AnsiH, Action::Send('h')).repeatable(),
+            Binding::new((), Modifiers::SHIFT, AnsiH, Action::Send('H')).repeatable(),
+        ];
+        let mut b = Bindings::new(rules, tx, false);
+        assert!(b.key_down(AnsiH, Modifiers::NONE, false, no_post));
+        assert!(b.key_down(AnsiH, Modifiers::SHIFT, true, no_post));
+        assert!(b.key_down(AnsiH, Modifiers::NONE, true, no_post));
+        assert!(b.key_up(AnsiH));
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::Command('h')));
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+
+    #[test]
+    fn leaving_and_reentering_a_mode_does_not_restart_a_held_key() {
+        let (mut b, rx) = setup();
+        assert!(b.key_down(AnsiR, Modifiers::COMMAND, false, no_post));
+        assert!(b.key_up(AnsiR));
+        assert!(b.key_down(AnsiH, Modifiers::NONE, false, no_post));
+        assert!(b.key_down(Escape, Modifiers::NONE, false, no_post));
+        assert!(b.key_down(AnsiH, Modifiers::NONE, true, no_post));
+        assert!(b.key_down(AnsiR, Modifiers::COMMAND, false, no_post));
+        assert!(b.key_down(AnsiH, Modifiers::NONE, true, no_post));
+        assert!(b.key_up(AnsiH));
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::Command('h')));
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+
+    #[test]
+    fn disconnect_during_repeat_does_not_leak_the_held_key() {
+        let (mut b, rx) = setup();
+        assert!(b.key_down(AnsiR, Modifiers::COMMAND, false, no_post));
+        assert!(b.key_down(AnsiH, Modifiers::NONE, false, no_post));
+        drop(rx);
+        assert!(b.key_down(AnsiH, Modifiers::NONE, true, no_post));
+        assert!(b.key_down(AnsiH, Modifiers::NONE, true, no_post));
+        assert!(b.key_up(AnsiH));
+        assert!(!b.key_down(Escape, Modifiers::NONE, false, no_post));
     }
 
     #[test]
@@ -530,12 +666,14 @@ mod tests {
 
     #[test]
     fn recovery_keeps_only_held_keys_and_resets_mode_and_caps_state() {
-        let (mut b, _rx) = setup();
+        let (mut b, rx) = setup();
         assert!(b.key_down(AnsiR, Modifiers::COMMAND, false, no_post));
         assert!(b.key_down(AnsiH, Modifiers::NONE, false, no_post));
         b.recover(true, |code| code == AnsiH.raw());
         assert!(!b.key_up(AnsiR));
         assert!(b.key_down(AnsiH, Modifiers::NONE, true, no_post));
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::Command('h')));
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
         assert!(b.key_up(AnsiH));
         assert!(!b.key_down(AnsiL, Modifiers::NONE, false, no_post));
         assert!(!b.caps_lock_changed(true));
@@ -566,16 +704,19 @@ mod tests {
     #[test]
     fn failed_synthetic_press_passes_the_original_key_pair_through() {
         let (tx, _rx) = mpsc::channel();
-        let rules = [Binding::new(
-            (),
-            Modifiers::NONE,
-            AnsiH,
-            Action::Press(AnsiL),
-        )];
+        let rules = [Binding::new((), Modifiers::NONE, AnsiH, Action::Press(AnsiL)).repeatable()];
         let mut b = Bindings::<()>::new(rules, tx, false);
         assert!(!b.key_down(AnsiH, Modifiers::NONE, false, |_| false));
         assert!(!b.key_up(AnsiH));
         assert!(b.key_down(AnsiH, Modifiers::NONE, false, |key| key == AnsiL));
+        let mut posted = None;
+        assert!(b.key_down(AnsiH, Modifiers::NONE, true, |key| {
+            posted = Some(key);
+            true
+        }));
+        assert_eq!(posted, Some(AnsiL));
+        assert!(b.key_down(AnsiH, Modifiers::NONE, true, |_| false));
+        assert!(b.key_down(AnsiH, Modifiers::NONE, true, no_post));
         assert!(b.key_up(AnsiH));
     }
 }

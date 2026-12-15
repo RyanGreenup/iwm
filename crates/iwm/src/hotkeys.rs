@@ -16,6 +16,7 @@ pub enum Command {
 }
 
 /// Command+R enters resize mode. Escape returns to normal mode.
+/// Hold H or L to resize at the macOS keyboard repeat rate.
 /// In normal mode, Caps Lock also sends Escape. Caps Lock still toggles.
 pub const BINDINGS: [Binding<Mode, Command>; 5] = {
     use Action::{Press, Send, SetMode};
@@ -26,8 +27,8 @@ pub const BINDINGS: [Binding<Mode, Command>; 5] = {
     [
         Binding::new(Normal, Modifiers::COMMAND, AnsiR, SetMode(Resize)),
         Binding::new(Normal, Modifiers::NONE, CapsLock, Press(Escape)),
-        Binding::new(Resize, Modifiers::NONE, AnsiH, Send(ResizeLeft)),
-        Binding::new(Resize, Modifiers::NONE, AnsiL, Send(ResizeRight)),
+        Binding::new(Resize, Modifiers::NONE, AnsiH, Send(ResizeLeft)).repeatable(),
+        Binding::new(Resize, Modifiers::NONE, AnsiL, Send(ResizeRight)).repeatable(),
         Binding::new(Resize, Modifiers::NONE, Escape, SetMode(Normal)),
     ]
 };
