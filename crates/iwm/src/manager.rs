@@ -1,7 +1,7 @@
 //! Replace desktop observations on each command. Keep iwm preferences by window ID.
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[cfg(any(target_os = "macos", test))]
 use macos_desktop::WindowAction;
@@ -9,6 +9,7 @@ use macos_desktop::{Application, Snapshot, WindowId};
 #[cfg(target_os = "macos")]
 use macos_desktop::{Desktop, WindowError};
 
+use crate::animation::{Animation, Easing};
 #[cfg(any(target_os = "macos", test))]
 use crate::hotkeys::Command;
 use crate::{Window, WindowState};
@@ -29,9 +30,56 @@ pub struct Workspace {
     pub master_ratio: f64,
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug)]
+struct Resize {
+    id: WindowId,
+    from: f64,
+    to: f64,
+    height: f64,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Resize {
+    fn frame(self, progress: f64) -> (WindowId, WindowAction) {
+        let width = if progress >= 1.0 {
+            self.to
+        } else {
+            self.from + (self.to - self.from) * progress
+        };
+        (
+            self.id,
+            WindowAction::Resize {
+                width,
+                height: self.height,
+            },
+        )
+    }
+
+    fn animate<E>(
+        self,
+        animation: Animation,
+        mut perform: impl FnMut(WindowId, WindowAction) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if (self.to - self.from).abs() < f64::EPSILON {
+            return Ok(());
+        }
+        animation.try_animate(|_, progress| {
+            // The snapshot already describes the first frame.
+            if progress > 0.0 {
+                let (id, action) = self.frame(progress);
+                perform(id, action)?;
+            }
+            Ok(())
+        })
+    }
+}
+
 #[derive(Debug)]
 pub struct Manager {
     pub active_workspace: Workspace,
+    /// Set the duration to zero for immediate resizing.
+    pub resize_animation: Animation,
     pub applications: HashMap<i32, Application>,
     /// Only windows that the most recent snapshot could read.
     pub windows: HashMap<WindowId, macos_desktop::Window>,
@@ -58,6 +106,10 @@ impl Manager {
                 id: workspace,
                 layout: Layout::Fibonacci,
                 master_ratio: 0.5,
+            },
+            resize_animation: Animation {
+                duration: Duration::from_millis(300),
+                easing: Easing::EaseInOut,
             },
             applications: HashMap::new(),
             windows: HashMap::new(),
@@ -109,14 +161,16 @@ impl Manager {
     #[cfg(target_os = "macos")]
     pub fn execute(&mut self, command: Command) -> Result<(), WindowError> {
         self.refresh()?;
-        let (id, action) = self
+        let resize = self
             .action_for(command)
             .ok_or(WindowError::NoFocusedFrame)?;
-        self.desktop.perform(id, action)
+        resize.animate(self.resize_animation, |id, action| {
+            self.desktop.perform(id, action)
+        })
     }
 
     #[cfg(any(target_os = "macos", test))]
-    fn action_for(&self, command: Command) -> Option<(WindowId, WindowAction)> {
+    fn action_for(&self, command: Command) -> Option<Resize> {
         const STEP: f64 = 20.0;
         match command {
             Command::ResizeLeft => self.resize_by(-STEP),
@@ -125,16 +179,15 @@ impl Manager {
     }
 
     #[cfg(any(target_os = "macos", test))]
-    fn resize_by(&self, points: f64) -> Option<(WindowId, WindowAction)> {
+    fn resize_by(&self, points: f64) -> Option<Resize> {
         let window = self.focused()?.observed;
         let frame = window.frame?;
-        Some((
-            window.id,
-            WindowAction::Resize {
-                width: (frame.width + points).max(1.0),
-                height: frame.height,
-            },
-        ))
+        Some(Resize {
+            id: window.id,
+            from: frame.width,
+            to: (frame.width + points).max(1.0),
+            height: frame.height,
+        })
     }
 
     /// Replace the entire snapshot. An unreadable window keeps its preferences, not its old frame.
@@ -264,7 +317,9 @@ mod tests {
             ..Snapshot::default()
         });
         assert_eq!(
-            manager.action_for(Command::ResizeLeft),
+            manager
+                .action_for(Command::ResizeLeft)
+                .map(|resize| resize.frame(1.0)),
             Some((
                 WindowId(2),
                 WindowAction::Resize {
@@ -285,7 +340,9 @@ mod tests {
             ..Snapshot::default()
         });
         assert_eq!(
-            manager.action_for(Command::ResizeRight),
+            manager
+                .action_for(Command::ResizeRight)
+                .map(|resize| resize.frame(1.0)),
             Some((
                 WindowId(1),
                 WindowAction::Resize {
@@ -306,7 +363,9 @@ mod tests {
             ..Snapshot::default()
         });
         assert_eq!(
-            manager.action_for(Command::ResizeRight),
+            manager
+                .action_for(Command::ResizeRight)
+                .map(|resize| resize.frame(1.0)),
             Some((
                 WindowId(1),
                 WindowAction::Resize {
@@ -322,6 +381,41 @@ mod tests {
         });
         assert!(manager.action_for(Command::ResizeLeft).is_none());
         assert!(manager.action_for(Command::ResizeRight).is_none());
+    }
+
+    #[test]
+    fn resize_interpolates_both_directions_and_stops_on_a_rejected_frame() {
+        let mut manager = Manager::default();
+        let mut focused = window(1, true);
+        focused.frame = Some(macos_desktop::Rect {
+            width: 100.0,
+            height: 200.0,
+            ..macos_desktop::Rect::default()
+        });
+        manager.update(Snapshot {
+            windows: vec![focused],
+            ..Snapshot::default()
+        });
+        for (command, midpoint) in [(Command::ResizeLeft, 90.0), (Command::ResizeRight, 110.0)] {
+            let resize = manager.action_for(command).unwrap();
+            assert_eq!(
+                resize.frame(0.5),
+                (
+                    WindowId(1),
+                    WindowAction::Resize {
+                        width: midpoint,
+                        height: 200.0
+                    }
+                )
+            );
+            let mut writes = 0;
+            let result = resize.animate(manager.resize_animation, |_, _| {
+                writes += 1;
+                Err("window closed")
+            });
+            assert_eq!(result, Err("window closed"));
+            assert_eq!(writes, 1);
+        }
     }
 
     #[test]

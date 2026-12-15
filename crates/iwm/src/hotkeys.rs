@@ -111,6 +111,7 @@ fn process_events<E: std::fmt::Display>(
     events: impl IntoIterator<Item = HotkeyEvent<Command>>,
     mut execute: impl FnMut(Command) -> Result<(), E>,
 ) {
+    // Finish each animation before taking the next command's snapshot.
     for event in events {
         match event {
             HotkeyEvent::Command(command) => {
@@ -144,5 +145,35 @@ mod tests {
             Err("window closed")
         });
         assert_eq!(commands, [Command::ResizeLeft, Command::ResizeRight]);
+    }
+
+    #[test]
+    fn queued_commands_do_not_interrupt_an_animation() {
+        use crate::animation::{Animation, Easing};
+        use std::time::Duration;
+
+        let animation = Animation {
+            duration: Duration::from_millis(1),
+            easing: Easing::EaseInOut,
+        };
+        let events = [
+            HotkeyEvent::Command(Command::ResizeRight),
+            HotkeyEvent::Command(Command::ResizeLeft),
+            HotkeyEvent::TapDisabled,
+        ];
+        let mut frames = Vec::new();
+        process_events(events, |command| {
+            animation.animate(|_, progress| frames.push((command, progress)));
+            Ok::<_, std::convert::Infallible>(())
+        });
+        assert_eq!(
+            frames,
+            [
+                (Command::ResizeRight, 0.0),
+                (Command::ResizeRight, 1.0),
+                (Command::ResizeLeft, 0.0),
+                (Command::ResizeLeft, 1.0),
+            ]
+        );
     }
 }

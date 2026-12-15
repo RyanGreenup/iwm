@@ -7,6 +7,7 @@
 //! the operations on them. `tests/architecture.rs` fails if `domain` imports
 //! `service`.
 
+pub mod animation;
 pub mod config;
 mod domain;
 pub mod hotkeys;
