@@ -170,7 +170,12 @@ fn confirm(
 #[derive(Default)]
 pub struct Desktop {
     tracked: Vec<Tracked>,
+    /// What the last scan read about each application. Most of it never changes.
+    applications: Vec<Known>,
 }
+
+/// A running application, its process and what a scan read. `None` if it cannot own windows.
+type Known = (Retained<NSRunningApplication>, i32, Option<Application>);
 
 impl std::fmt::Debug for Desktop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -218,6 +223,7 @@ impl Desktop {
             ..Snapshot::default()
         };
         let mut tracked = Vec::with_capacity(self.tracked.len());
+        let mut applications = Vec::with_capacity(self.applications.len());
         let started = Instant::now();
         let records = if quartz_only {
             None
@@ -232,7 +238,11 @@ impl Desktop {
                 .as_ref()
                 .is_none_or(|all| all.iter().any(|w| w.pid == pid && w.layer == 0))
         };
-        for_each_application(|app, info| {
+        for_each_application(&self.applications, &owns_window, |app, info| {
+            applications.push((app.clone(), app.processIdentifier(), info.clone()));
+            let Some(info) = info else {
+                return Ok(());
+            };
             let pid = info.pid;
             let active = info.active;
             let regular = info.activation_policy == NSApplicationActivationPolicy::Regular.0;
@@ -331,6 +341,7 @@ impl Desktop {
             );
         }
         self.tracked = tracked;
+        self.applications = applications;
         Ok(result)
     }
 
@@ -497,12 +508,38 @@ impl Desktop {
 // Stream thread-safe AppKit reads to the AX thread in NSWorkspace order.
 // Each worker sends one result per slot, including skipped applications.
 fn for_each_application(
-    mut visit: impl FnMut(&Retained<NSRunningApplication>, Application) -> Result<(), WindowError>,
+    known: &[Known],
+    owns_window: &(impl Fn(i32) -> bool + Sync),
+    mut visit: impl FnMut(
+        &Retained<NSRunningApplication>,
+        Option<Application>,
+    ) -> Result<(), WindowError>,
 ) -> Result<(), WindowError> {
     const WORKERS: usize = 4;
     let apps = NSWorkspace::sharedWorkspace()
         .runningApplications()
         .to_vec();
+    if std::env::var_os("IWM_TRACE").is_some() {
+        let time = |what: &str, f: &dyn Fn()| {
+            let t = Instant::now();
+            f();
+            eprint!(" {what}={:?}", t.elapsed());
+        };
+        eprint!("TRACE apps n={} known={}", apps.len(), known.len());
+        time("list_again", &|| { let _ = NSWorkspace::sharedWorkspace().runningApplications().to_vec(); });
+        time("pid", &|| for app in &apps { let _ = app.processIdentifier(); });
+        time("lookup", &|| for app in &apps { let pid = app.processIdentifier(); let _ = known.iter().find(|(old, id, _)| *id == pid && old == app); });
+        time("old_terminated", &|| for (old, _, _) in known { let _ = old.isTerminated(); });
+        time("old_active", &|| for (old, _, _) in known { let _ = old.isActive(); });
+        time("old_hidden", &|| for (old, _, _) in known { let _ = old.isHidden(); });
+        time("old_finished", &|| for (old, _, _) in known { let _ = old.isFinishedLaunching(); });
+        time("old_menubar", &|| for (old, _, _) in known { let _ = old.ownsMenuBar(); });
+        time("new_terminated", &|| for app in &apps { let _ = app.isTerminated(); });
+        time("new_active", &|| for app in &apps { let _ = app.isActive(); });
+        time("new_policy", &|| for app in &apps { let _ = app.activationPolicy(); });
+        time("new_hidden", &|| for app in &apps { let _ = app.isHidden(); });
+        eprintln!();
+    }
     std::thread::scope(|scope| {
         let mut streams = Vec::with_capacity(WORKERS);
         for offset in 0..WORKERS.min(apps.len()) {
@@ -512,8 +549,13 @@ fn for_each_application(
             scope.spawn(move || {
                 autoreleasepool(|_| {
                     for app in batch {
-                        let item = Application::read(app).map(|info| (app, info));
-                        if tx.send(item).is_err() {
+                        // AppKit keeps an object from an earlier scan up to date. The first
+                        // read from a new object costs a request to Launch Services.
+                        let pid = app.processIdentifier();
+                        let old = known.iter().find(|(old, id, _)| *id == pid && old == app);
+                        let app = old.map_or(app, |(old, _, _)| old);
+                        let info = Application::read(app, old.map(|(_, _, info)| info), owns_window);
+                        if tx.send((app, info)).is_err() {
                             break;
                         }
                     }
@@ -521,37 +563,55 @@ fn for_each_application(
             });
         }
         for rx in streams.iter().cycle().take(apps.len()) {
-            if let Some((app, info)) = rx.recv().expect("application reader exited early") {
-                visit(app, info)?;
-            }
+            let (app, info) = rx.recv().expect("application reader exited early");
+            visit(app, info)?;
         }
         Ok(())
     })
 }
 
 impl Application {
-    fn read(app: &NSRunningApplication) -> Option<Self> {
-        let policy = app.activationPolicy();
-        if policy == NSApplicationActivationPolicy::Prohibited || app.isTerminated() {
-            return None;
-        }
+    /// Read the state that changes. Read the rest only if the last scan did not, in `known`.
+    /// An application that gained a normal window can have changed its activation policy.
+    fn read(
+        app: &Retained<NSRunningApplication>,
+        known: Option<&Option<Self>>,
+        owns_window: impl Fn(i32) -> bool,
+    ) -> Option<Self> {
         let pid = app.processIdentifier();
-        if pid <= 0 || pid.cast_unsigned() == std::process::id() {
+        if pid <= 0 || pid.cast_unsigned() == std::process::id() || app.isTerminated() {
             return None;
         }
+        let regular = NSApplicationActivationPolicy::Regular.0;
+        let fixed = match known {
+            Some(Some(info)) if info.activation_policy == regular || !owns_window(pid) => {
+                info.clone()
+            }
+            Some(None) if !owns_window(pid) => return None,
+            _ => {
+                let policy = app.activationPolicy();
+                if policy == NSApplicationActivationPolicy::Prohibited {
+                    return None;
+                }
+                Self {
+                    name: app.localizedName().map(|s| s.to_string()),
+                    bundle_id: app.bundleIdentifier().map(|s| s.to_string()),
+                    bundle_path: app.bundleURL().and_then(|s| s.to_file_path()),
+                    executable_path: app.executableURL().and_then(|s| s.to_file_path()),
+                    launched_at_unix_seconds: app.launchDate().map(|d| d.timeIntervalSince1970()),
+                    architecture: app.executableArchitecture(),
+                    activation_policy: policy.0,
+                    ..Self::default()
+                }
+            }
+        };
         Some(Self {
             pid,
             active: app.isActive(),
             hidden: app.isHidden(),
-            name: app.localizedName().map(|s| s.to_string()),
-            bundle_id: app.bundleIdentifier().map(|s| s.to_string()),
-            bundle_path: app.bundleURL().and_then(|s| s.to_file_path()),
-            executable_path: app.executableURL().and_then(|s| s.to_file_path()),
-            launched_at_unix_seconds: app.launchDate().map(|d| d.timeIntervalSince1970()),
-            architecture: app.executableArchitecture(),
-            activation_policy: policy.0,
             finished_launching: app.isFinishedLaunching(),
             owns_menu_bar: app.ownsMenuBar(),
+            ..fixed
         })
     }
 

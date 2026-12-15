@@ -86,7 +86,7 @@ impl serde::Serialize for WindowCapabilities {
     }
 }
 
-#[derive(Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "Independent AppKit flags, not a state machine"
