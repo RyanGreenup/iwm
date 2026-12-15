@@ -85,11 +85,22 @@ download-sdk dest=(home_directory() / ".local/share") flavour="open-sdk":
       sys.exit(f"no {{ flavour }} assets in release {release['tag_name']}")
   _, version, asset = max(candidates, key=lambda c: c[0])
 
+  # Install under a version-free name so `build` keeps working when a newer
+  # SDK ships. The marker records which asset is installed, so a new release
+  # (or a different flavour) replaces it and an unchanged one is skipped.
   dest = os.path.expanduser("{{ dest }}")
-  sdk_dir = os.path.join(dest, f"MacOSX{version}.sdk")
-  if os.path.isdir(sdk_dir):
-      print(f"{sdk_dir} already exists ({release['tag_name']}), nothing to do")
+  sdk_dir = os.path.join(dest, "MacOSX.sdk")
+  marker = os.path.join(sdk_dir, ".osxcross-open-sdk-asset")
+  try:
+      with open(marker) as f:
+          installed = f.read().strip()
+  except FileNotFoundError:
+      installed = None
+  if installed == asset["name"]:
+      print(f"{sdk_dir} is already {asset['name']}, nothing to do")
       sys.exit(0)
+  if installed is None and os.path.exists(sdk_dir):
+      sys.exit(f"{sdk_dir} exists but was not installed by this recipe; move it aside first")
 
   print(f"downloading {asset['name']} ({asset['size'] // 1024} KiB)")
   os.makedirs(dest, exist_ok=True)
@@ -102,13 +113,26 @@ download-sdk dest=(home_directory() / ".local/share") flavour="open-sdk":
       extracted = os.path.join(tmp, f"MacOSX{version}.sdk")
       if not os.path.isdir(extracted):
           sys.exit(f"{asset['name']} did not contain MacOSX{version}.sdk")
+      with open(os.path.join(extracted, ".osxcross-open-sdk-asset"), "w") as f:
+          f.write(asset["name"] + "\n")
+      # Swap the old SDK out only once the new one is fully unpacked.
+      if os.path.exists(sdk_dir):
+          os.rename(sdk_dir, os.path.join(tmp, "old.sdk"))
       os.rename(extracted, sdk_dir)
 
-  print(f"SDK installed at {sdk_dir}")
-  print(f'export SDKROOT="{sdk_dir}"')
+  print(f"MacOSX {version} SDK ({release['tag_name']}) installed at {sdk_dir}")
 
-build:
-  export SDKROOT="$HOME/.local/share/MacOSX26.5.sdk"
+# cross-compile the workspace for Intel and Apple silicon macOS
+build sdk=(home_directory() / ".local/share/MacOSX.sdk"):
+  #!/usr/bin/env bash
+  set -euo pipefail
+  if [ ! -d '{{ sdk }}' ]; then
+    echo "no SDK at {{ sdk }}; run 'just download-sdk' first" >&2
+    exit 1
+  fi
+  export SDKROOT='{{ sdk }}'
+  # rustup ships rust-lld inside the toolchain, not on PATH.
+  export PATH="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin:$PATH"
   export CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER=rust-lld
   export CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=rust-lld
   cargo build --target x86_64-apple-darwin
