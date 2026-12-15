@@ -35,11 +35,9 @@ pub(crate) enum Followup {
     Quit,
 }
 
-/// Tags apply to standard windows. Dialogs and panels stay where they are.
+/// A window that ignores this many requests in a row keeps its state.
 #[cfg(any(target_os = "macos", test))]
-fn managed(window: &macos_desktop::Window) -> bool {
-    window.subrole.as_deref() == Some("AXStandardWindow")
-}
+const PATIENCE: u8 = 3;
 
 #[cfg(any(target_os = "macos", test))]
 fn neighbor(list: &[WindowId], current: Option<WindowId>, forward: bool) -> Option<WindowId> {
@@ -52,6 +50,13 @@ fn neighbor(list: &[WindowId], current: Option<WindowId>, forward: bool) -> Opti
 
 #[cfg(any(target_os = "macos", test))]
 impl Manager {
+    /// Tags apply to standard windows. Dialogs and panels stay where they are.
+    fn managed(&self, id: WindowId) -> bool {
+        self.window_state
+            .get(&id)
+            .is_some_and(|state| state.managed)
+    }
+
     fn shown(&self, id: WindowId) -> bool {
         self.window_state
             .get(&id)
@@ -77,8 +82,9 @@ impl Manager {
             .copied()
             .filter(|&id| {
                 self.shown(id)
+                    && self.managed(id)
                     && self.windows.get(&id).is_some_and(|window| {
-                        managed(window) && window.minimized != Some(true) && window.frame.is_some()
+                        window.minimized != Some(true) && window.frame.is_some()
                     })
             })
             .collect()
@@ -93,8 +99,7 @@ impl Manager {
 
     /// The focused window if tags apply to it.
     fn focused_managed(&self) -> Option<WindowId> {
-        self.focused
-            .filter(|id| self.windows.get(id).is_some_and(managed))
+        self.focused.filter(|id| self.managed(*id))
     }
 
     /// Change tags, order and layout settings. Return what the desktop must do next.
@@ -201,12 +206,15 @@ impl Manager {
         }
         let mut changes = Vec::new();
         for id in self.order.clone() {
-            let Some(window) = self.windows.get(&id).filter(|window| managed(window)) else {
+            let Some(window) = self.windows.get(&id).filter(|_| self.managed(id)) else {
                 continue;
             };
             let (shown, minimized) = (self.shown(id), window.minimized);
             let can_minimize = window.capabilities.contains(WindowCapabilities::MINIMIZE);
-            let stubborn = self.stubborn.contains(&id);
+            let stubborn = self
+                .stubborn
+                .get(&id)
+                .is_some_and(|count| *count >= PATIENCE);
             let Some(state) = self.window_state.get_mut(&id) else {
                 continue;
             };
@@ -249,7 +257,7 @@ impl Manager {
     fn focus_candidate(&self, cycle: &[WindowId]) -> Option<WindowId> {
         let usable = self.focused.is_some_and(|id| {
             self.windows.get(&id).is_some_and(|window| {
-                window.minimized != Some(true) && (!managed(window) || self.shown(id))
+                window.minimized != Some(true) && (!self.managed(id) || self.shown(id))
             })
         });
         if usable {
@@ -355,20 +363,23 @@ impl Manager {
         let changes = self.visibility();
         if !changes.is_empty() {
             let results = self.desktop.set_minimized(&changes);
+            self.refresh()?;
+            // A busy app can report an error for a request that it still carries out.
             for (&(id, minimize), result) in changes.iter().zip(results) {
-                let hidden = match result {
-                    Ok(()) => minimize,
-                    Err(error) => {
-                        self.stubborn.push(id);
-                        failure.get_or_insert(error);
-                        false
-                    }
-                };
+                let observed = self.windows.get(&id).and_then(|window| window.minimized);
+                if observed == Some(minimize) {
+                    self.stubborn.remove(&id);
+                } else {
+                    *self.stubborn.entry(id).or_default() += 1;
+                    let error = result
+                        .err()
+                        .unwrap_or(WindowError::MinimizeNotConfirmed(id));
+                    failure.get_or_insert(error);
+                }
                 if let Some(state) = self.window_state.get_mut(&id) {
-                    state.hidden = hidden;
+                    state.hidden = minimize && observed == Some(true);
                 }
             }
-            self.refresh()?;
         }
 
         let placements = self.placements(Desktop::usable_frame)?;

@@ -73,16 +73,21 @@ impl Tracked {
         if current == Some(target) || (current.is_none() && !target) {
             return Ok(false);
         }
-        accessibility::perform(&self.element, WindowAction::Minimize(target))?;
+        match accessibility::perform(&self.element, WindowAction::Minimize(target)) {
+            // An app that still animates another window answers late but obeys.
+            Ok(()) | Err(AXError::CannotComplete) => {}
+            Err(error) => return Err(error.into()),
+        }
         // Some windows expose only the minimize button, with no state to poll.
         Ok(current.is_some())
     }
 
     fn confirm_minimized(&self, target: bool) -> Result<(), WindowError> {
         confirm(
-            Duration::from_secs(1),
+            Duration::from_secs(2),
             WindowError::MinimizeNotConfirmed(self.id),
-            || Ok(accessibility::minimized(&self.element)? == Some(target)),
+            // The app does not answer while it animates.
+            || Ok(accessibility::minimized(&self.element).ok().flatten() == Some(target)),
         )
     }
 }
@@ -361,7 +366,7 @@ impl Desktop {
                 ..
             } = self.live_window(id)?;
             let highlight = pulse::should_show(pulse, || {
-                accessibility::has_global_focus(owner, element)
+                accessibility::has_global_focus(owner, element, || app.isActive())
                     .ok()
                     .flatten()
             });
@@ -379,7 +384,12 @@ impl Desktop {
             confirm(
                 Duration::from_millis(250),
                 WindowError::FocusNotConfirmed(id),
-                || Ok(accessibility::has_global_focus(owner, element)? == Some(true)),
+                || {
+                    Ok(
+                        accessibility::has_global_focus(owner, element, || app.isActive())?
+                            == Some(true),
+                    )
+                },
             )?;
             pulse::show(if highlight {
                 accessibility::window_frame(element).ok().flatten()

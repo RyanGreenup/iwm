@@ -341,15 +341,20 @@ pub(crate) fn focus(element: &AXUIElement) -> Result<(), AXError> {
 pub(crate) fn has_global_focus(
     owner: &AXUIElement,
     element: &AXUIElement,
+    owner_active: impl FnOnce() -> bool,
 ) -> Result<Option<bool>, AXError> {
     // SAFETY: The system-wide AX element requires no arguments.
     let system = unsafe { AXUIElement::new_system_wide() };
-    let [app] = read(&system, [ns_string!("AXFocusedApplication")])?;
-    let Some(app) = app.get::<AXUIElement>() else {
-        return Ok(None);
+    let active = match read(&system, [ns_string!("AXFocusedApplication")]) {
+        Ok([app]) => match app.get::<AXUIElement>() {
+            Some(app) => app == owner,
+            None => return Ok(None),
+        },
+        // A process started over SSH cannot read the system-wide element.
+        Err(_) => owner_active(),
     };
-    crate::window::global_focus(app == owner, || {
-        let [window] = read(app, [ns_string!("AXFocusedWindow")])?;
+    crate::window::global_focus(active, || {
+        let [window] = read(owner, [ns_string!("AXFocusedWindow")])?;
         Ok(window
             .get::<AXUIElement>()
             .map(|focused| focused == element))

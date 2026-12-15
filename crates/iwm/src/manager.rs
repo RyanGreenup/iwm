@@ -236,8 +236,8 @@ pub struct Manager {
     /// The target of the last layout write to each window and the frame seen afterwards.
     /// An app can refuse part of a target, for example below its minimum size.
     pub(crate) settled: HashMap<WindowId, (macos_desktop::Rect, Option<macos_desktop::Rect>)>,
-    /// Windows that did not confirm a request to minimize or restore.
-    pub(crate) stubborn: Vec<WindowId>,
+    /// How often in a row each window ignored a request to minimize or restore.
+    pub(crate) stubborn: HashMap<WindowId, u8>,
     /// The windows shown when the last synchronization ended.
     #[cfg(target_os = "macos")]
     pub(crate) last_cycle: Vec<WindowId>,
@@ -277,7 +277,7 @@ impl Manager {
             focused: None,
             order: Vec::new(),
             settled: HashMap::new(),
-            stubborn: Vec::new(),
+            stubborn: HashMap::new(),
             #[cfg(target_os = "macos")]
             last_cycle: Vec::new(),
             #[cfg(target_os = "macos")]
@@ -507,6 +507,7 @@ impl Manager {
             if self.windows.get(&id) != Some(window) {
                 state.updated_at = now;
             }
+            state.managed |= window.subrole.as_deref() == Some("AXStandardWindow");
             if window.is_focused(FocusKind::Global) == Some(true) {
                 focused = Some(id);
             }
@@ -528,7 +529,7 @@ impl Manager {
         self.order.retain(|id| self.window_state.contains_key(id));
         self.settled.retain(|id, _| self.windows.contains_key(id));
         self.stubborn
-            .retain(|id| self.window_state.contains_key(id));
+            .retain(|id, _| self.window_state.contains_key(id));
         if first && let Some(id) = focused {
             self.order.retain(|other| *other != id);
             self.order.insert(0, id);
