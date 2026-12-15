@@ -1,0 +1,14 @@
+[settings]
+sops.rops = false # Use the real sops CLI instead of mise's builtin Rust parser
+
+
+[env]
+'_'.file = { path = ".env.yaml" }
+CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER = "rust-lld"
+CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER = "rust-lld"
+
+[tools]
+age = "latest"
+bun = "latest"
+pnpm = "latest"
+sops = "latest"
