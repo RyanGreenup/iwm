@@ -18,5 +18,5 @@ pub use crate::simulation::{Shortcut, Step, simulate};
 pub use crate::tags::Tags;
 pub use crate::tiling::Flow;
 pub use crate::window::Window;
-pub use crate::window_state::WindowState;
+pub use crate::window_state::{Hiding, WindowState};
 pub use macos_desktop::{Action, FocusKind, FocusPulse, Rect};

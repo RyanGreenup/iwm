@@ -15,7 +15,7 @@ use crate::manager::apply_placements;
 #[cfg(any(target_os = "macos", test))]
 use crate::manager::{Placement, Transition, tileable};
 #[cfg(any(target_os = "macos", test))]
-use crate::{Layout, Manager, Tags};
+use crate::{Hiding, Layout, Manager, Tags};
 
 /// Whether the manager keeps running after a command.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -195,9 +195,10 @@ impl Manager {
     /// Windows to minimize (`true`) or restore (`false`) so that the desktop matches the view.
     /// If the user restored a hidden window, the view changes to its tags first.
     pub(crate) fn visibility(&mut self) -> Vec<(WindowId, bool)> {
+        let hiding = |manager: &Self, id| manager.window_state.get(&id).map(|state| state.hiding);
         let minimized = |manager: &Self, id| manager.windows.get(&id).and_then(|w| w.minimized);
         let restored = self.order.iter().copied().find(|&id| {
-            self.window_state.get(&id).is_some_and(|state| state.hidden)
+            hiding(self, id) == Some(Hiding::Hidden)
                 && minimized(self, id) == Some(false)
                 && !self.shown(id)
         });
@@ -218,17 +219,43 @@ impl Manager {
             let Some(state) = self.window_state.get_mut(&id) else {
                 continue;
             };
-            if !shown && minimized == Some(false) && can_minimize && !stubborn {
-                changes.push((id, true));
-            } else if shown && state.hidden {
-                if minimized == Some(true) && !stubborn {
-                    changes.push((id, false));
-                } else {
-                    state.hidden = false;
+            match (shown, minimized) {
+                (false, Some(false)) if can_minimize && !stubborn => changes.push((id, true)),
+                (false, Some(true)) if state.hiding == Hiding::Requested => {
+                    state.hiding = Hiding::Hidden;
                 }
+                (true, Some(true)) if state.hiding != Hiding::Shown && !stubborn => {
+                    changes.push((id, false));
+                }
+                (true, Some(false)) => state.hiding = Hiding::Shown,
+                _ => {}
             }
         }
+        // Show the new view before the old one leaves.
+        changes.sort_by_key(|(_, minimize)| *minimize);
         changes
+    }
+
+    /// Record what a snapshot shows after a request to minimize or restore `id`.
+    /// A busy app can report an error for a request that it still carries out,
+    /// so only the observation counts.
+    pub(crate) fn observe_request(&mut self, id: WindowId, minimize: bool) -> bool {
+        let observed = self.windows.get(&id).and_then(|window| window.minimized);
+        let Some(state) = self.window_state.get_mut(&id) else {
+            return false;
+        };
+        match (minimize, observed) {
+            (true, Some(true)) => state.hiding = Hiding::Hidden,
+            (true, _) => state.hiding = Hiding::Requested,
+            (false, Some(false)) => state.hiding = Hiding::Shown,
+            (false, _) => {}
+        }
+        if observed == Some(!minimize) {
+            *self.stubborn.entry(id).or_default() += 1;
+        } else if observed.is_some() {
+            self.stubborn.remove(&id);
+        }
+        observed == Some(minimize)
     }
 
     /// Keep the placements that still need a write.
@@ -279,7 +306,7 @@ impl Manager {
         let mut hidden: Vec<_> = self
             .window_state
             .iter()
-            .filter(|(_, state)| state.hidden)
+            .filter(|(_, state)| state.hiding != Hiding::Shown)
             .map(|(id, _)| *id)
             .collect();
         hidden.sort_unstable_by_key(|id| id.0);
@@ -346,16 +373,29 @@ impl Manager {
     /// Returns the first window that did not confirm the change.
     pub fn release(&mut self) -> Result<(), WindowError> {
         self.set_view(Tags::ALL);
-        let mut changes = Vec::new();
-        for (id, state) in &mut self.window_state {
-            if std::mem::take(&mut state.hidden) {
-                changes.push((*id, false));
+        let mut result = Ok(());
+        // A busy app can ignore a request. Leave no window behind.
+        for _ in 0..PATIENCE {
+            let changes: Vec<_> = self
+                .window_state
+                .iter()
+                .filter(|(_, state)| state.hiding != Hiding::Shown)
+                .map(|(id, _)| (*id, false))
+                .collect();
+            if changes.is_empty() {
+                return Ok(());
+            }
+            result = self
+                .desktop
+                .set_minimized(&changes)
+                .into_iter()
+                .collect::<Result<(), _>>();
+            self.refresh()?;
+            for (id, _) in changes {
+                self.observe_request(id, false);
             }
         }
-        self.desktop
-            .set_minimized(&changes)
-            .into_iter()
-            .collect::<Result<(), _>>()
+        result
     }
 
     fn sync(&mut self, force: bool, focus: Option<WindowId>) -> Result<(), WindowError> {
@@ -364,20 +404,11 @@ impl Manager {
         if !changes.is_empty() {
             let results = self.desktop.set_minimized(&changes);
             self.refresh()?;
-            // A busy app can report an error for a request that it still carries out.
             for (&(id, minimize), result) in changes.iter().zip(results) {
-                let observed = self.windows.get(&id).and_then(|window| window.minimized);
-                if observed == Some(minimize) {
-                    self.stubborn.remove(&id);
-                } else {
-                    *self.stubborn.entry(id).or_default() += 1;
-                    let error = result
-                        .err()
-                        .unwrap_or(WindowError::MinimizeNotConfirmed(id));
+                if !self.observe_request(id, minimize)
+                    && let Err(error) = result
+                {
                     failure.get_or_insert(error);
-                }
-                if let Some(state) = self.window_state.get_mut(&id) {
-                    state.hidden = minimize && observed == Some(true);
                 }
             }
         }
@@ -460,6 +491,11 @@ mod tests {
         manager.tiled().into_iter().map(|(id, _)| id.0).collect()
     }
 
+    fn changes(manager: &mut Manager) -> Vec<(u64, bool)> {
+        let changes = manager.visibility();
+        changes.into_iter().map(|(id, hide)| (id.0, hide)).collect()
+    }
+
     /// Apply the visibility changes as the desktop would and report them.
     fn settle(manager: &mut Manager, focused: u64) -> Vec<(u64, bool)> {
         let changes = manager.visibility();
@@ -469,14 +505,14 @@ mod tests {
             let key = WindowId(id.unsigned_abs());
             let change = changes.iter().find(|(changed, _)| *changed == key);
             let minimized = change.map_or(manager.windows[&key].minimized == Some(true), |c| c.1);
-            if let Some((_, hidden)) = change {
-                manager.window_state.get_mut(&key).unwrap().hidden = *hidden;
-            }
             if minimized {
                 *id = -*id;
             }
         }
         observe(manager, focused, &ids);
+        for (id, minimize) in &changes {
+            assert!(manager.observe_request(*id, *minimize));
+        }
         changes.into_iter().map(|(id, hide)| (id.0, hide)).collect()
     }
 
@@ -594,8 +630,53 @@ mod tests {
         observe(&mut manager, 2, &[1, 2, -3]);
         assert_eq!(settle(&mut manager, 2), [(1, true)]);
         assert_eq!(manager.active_workspace.view, Tags::single(5).unwrap());
-        assert!(!manager.window_state[&WindowId(2)].hidden);
+        assert_eq!(manager.window_state[&WindowId(2)].hiding, Hiding::Shown);
         assert_eq!(tiled(&manager), [2]);
+    }
+
+    #[test]
+    fn a_busy_app_does_not_lose_a_hidden_window() {
+        let mut manager = Manager::default();
+        observe(&mut manager, 1, &[1, 2]);
+        manager.transition(Command::View(2));
+        assert_eq!(changes(&mut manager), [(1, true), (2, true)]);
+        // Window 1 is minimized. Window 2 still shows and the app did not answer for it.
+        observe(&mut manager, 0, &[-1, 2]);
+        assert!(manager.observe_request(WindowId(1), true));
+        manager.windows.remove(&WindowId(2));
+        assert!(!manager.observe_request(WindowId(2), true));
+        assert_eq!(manager.window_state[&WindowId(2)].hiding, Hiding::Requested);
+        // A slow minimize is not a window that the user restored.
+        observe(&mut manager, 0, &[-1, 2]);
+        assert_eq!(changes(&mut manager), [(2, true)]);
+        assert_eq!(manager.active_workspace.view, Tags::single(2).unwrap());
+        observe(&mut manager, 0, &[-1, -2]);
+        assert_eq!(manager.visibility(), []);
+        assert_eq!(manager.window_state[&WindowId(2)].hiding, Hiding::Hidden);
+
+        manager.transition(Command::View(1));
+        assert_eq!(changes(&mut manager), [(1, false), (2, false)]);
+        // A window that ignores three requests in a row is left alone.
+        for _ in 0..3 {
+            assert!(!manager.observe_request(WindowId(2), false));
+        }
+        assert_eq!(changes(&mut manager), [(1, false)]);
+    }
+
+    #[test]
+    fn minimized_windows_stay_managed_when_macos_calls_them_dialogs() {
+        let mut manager = Manager::default();
+        observe(&mut manager, 1, &[1, 2]);
+        manager.transition(Command::Tag(2));
+        assert_eq!(settle(&mut manager, 2), [(1, true)]);
+        manager.transition(Command::View(2));
+        let mut windows = vec![window(1, false, true), window(2, true, false)];
+        windows[0].subrole = Some("AXDialog".into());
+        manager.update(Snapshot {
+            windows,
+            ..Snapshot::default()
+        });
+        assert_eq!(changes(&mut manager), [(1, false), (2, true)]);
     }
 
     #[test]

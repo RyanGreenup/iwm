@@ -69,12 +69,16 @@ impl Tracked {
 
     /// Ask for the state without waiting. Return whether the app can confirm the change.
     fn request_minimized(&self, target: bool) -> Result<bool, WindowError> {
-        let current = accessibility::minimized(&self.element)?;
+        let current = match accessibility::minimized(&self.element) {
+            Ok(current) => current,
+            // An app that animates another window does not answer. Ask again while confirming.
+            Err(AXError::CannotComplete) => return Ok(true),
+            Err(error) => return Err(error.into()),
+        };
         if current == Some(target) || (current.is_none() && !target) {
             return Ok(false);
         }
         match accessibility::perform(&self.element, WindowAction::Minimize(target)) {
-            // An app that still animates another window answers late but obeys.
             Ok(()) | Err(AXError::CannotComplete) => {}
             Err(error) => return Err(error.into()),
         }
@@ -83,12 +87,55 @@ impl Tracked {
     }
 
     fn confirm_minimized(&self, target: bool) -> Result<(), WindowError> {
-        confirm(
-            Duration::from_secs(2),
-            WindowError::MinimizeNotConfirmed(self.id),
-            // The app does not answer while it animates.
-            || Ok(accessibility::minimized(&self.element).ok().flatten() == Some(target)),
-        )
+        confirm_all(&mut [(self, target, Ok(true))]);
+        if self.has_minimized(target) {
+            Ok(())
+        } else {
+            Err(WindowError::MinimizeNotConfirmed(self.id))
+        }
+    }
+
+    fn has_minimized(&self, target: bool) -> bool {
+        accessibility::minimized(&self.element).ok().flatten() == Some(target)
+    }
+}
+
+/// One window, its wanted minimized state and whether the app still has to confirm it.
+type MinimizeRequest<'a> = (&'a Tracked, bool, Result<bool, WindowError>);
+
+/// Wait until every confirmable request shows its state, or mark it as not confirmed.
+/// An app that animates one window can drop the request for the next one and
+/// answers nothing meanwhile, so check the windows in turn and repeat the requests.
+fn confirm_all(requests: &mut [MinimizeRequest<'_>]) {
+    const REPEAT: Duration = Duration::from_millis(400);
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut repeat_at = Instant::now() + REPEAT;
+    loop {
+        let repeat = Instant::now() >= repeat_at;
+        let mut waiting = false;
+        for (window, target, pending) in requests.iter_mut() {
+            if !matches!(pending, Ok(true)) {
+                continue;
+            }
+            if window.has_minimized(*target) {
+                *pending = Ok(false);
+            } else if Instant::now() >= deadline {
+                *pending = Err(WindowError::MinimizeNotConfirmed(window.id));
+            } else {
+                waiting = true;
+                if repeat {
+                    let _ =
+                        accessibility::perform(&window.element, WindowAction::Minimize(*target));
+                }
+            }
+        }
+        if !waiting {
+            return;
+        }
+        if repeat {
+            repeat_at = Instant::now() + REPEAT;
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -294,21 +341,29 @@ impl Desktop {
     /// The results keep the order of `changes`.
     pub fn set_minimized(&self, changes: &[(WindowId, bool)]) -> Vec<Result<(), WindowError>> {
         autoreleasepool(|_| {
-            let requests: Vec<_> = changes
+            let mut requests: Vec<(Option<MinimizeRequest<'_>>, Option<WindowError>)> = changes
                 .iter()
-                .map(|&(id, target)| -> Result<_, WindowError> {
-                    let window = self.live_window(id)?;
-                    Ok((window, target, window.request_minimized(target)?))
+                .map(|&(id, target)| match self.live_window(id) {
+                    Ok(window) => (
+                        Some((window, target, window.request_minimized(target))),
+                        None,
+                    ),
+                    Err(error) => (None, Some(error)),
                 })
                 .collect();
+            let mut live: Vec<_> = requests
+                .iter_mut()
+                .filter_map(|(request, _)| request.take())
+                .collect();
+            confirm_all(&mut live);
+            let mut live = live.into_iter();
             requests
                 .into_iter()
-                .map(|request| {
-                    let (window, target, confirmable) = request?;
-                    if confirmable {
-                        window.confirm_minimized(target)?;
-                    }
-                    Ok(())
+                .map(|(_, error)| match error {
+                    Some(error) => Err(error),
+                    None => live
+                        .next()
+                        .map_or(Ok(()), |(_, _, result)| result.map(drop)),
                 })
                 .collect()
         })
