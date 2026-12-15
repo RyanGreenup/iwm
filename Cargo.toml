@@ -22,7 +22,7 @@ workspace_checks = { path = "crates/workspace_checks" }
 # External crates
 bitflags = "2.13.2"
 block2 = "0.6.2"
-clap = { version = "4.6.9", features = ["derive", "env"] }
+clap = { version = "4.6.9", features = ["derive"] }
 clap_complete = "4.6.12"
 garde = { version = "0.23.0", features = ["derive"] }
 objc2 = "0.6.5"

@@ -16,6 +16,8 @@ mod quartz;
 mod remap;
 #[cfg(target_os = "macos")]
 mod runloop;
+#[cfg(any(target_os = "macos", test))]
+mod screen;
 mod window;
 
 #[cfg(target_os = "macos")]

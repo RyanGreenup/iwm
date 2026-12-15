@@ -150,9 +150,9 @@ fn frame(position: &Value, size: &Value) -> Option<Rect> {
     })
 }
 
-pub(crate) fn window_frame(element: &AXUIElement) -> Option<Rect> {
-    let [position, size] = read(element, [ns_string!("AXPosition"), ns_string!("AXSize")]).ok()?;
-    frame(&position, &size)
+pub(crate) fn window_frame(element: &AXUIElement) -> Result<Option<Rect>, AXError> {
+    let [position, size] = read(element, [ns_string!("AXPosition"), ns_string!("AXSize")])?;
+    Ok(frame(&position, &size))
 }
 
 fn settable(element: &AXUIElement, key: &NSString) -> Result<bool, AXError> {
@@ -278,10 +278,44 @@ pub(crate) fn window(
     })
 }
 
+pub(crate) fn minimized(element: &AXUIElement) -> Result<Option<bool>, AXError> {
+    let [value] = read(element, [ns_string!("AXMinimized")])?;
+    Ok(value.boolean())
+}
+
 pub(crate) fn restore_if_minimized(element: &AXUIElement) -> Result<(), AXError> {
-    let [minimized] = read(element, [ns_string!("AXMinimized")])?;
-    if minimized.boolean() == Some(true) {
+    if minimized(element)? == Some(true) {
         perform(element, WindowAction::Minimize(false))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn maximize(element: &AXUIElement, current: Rect, target: Rect) -> Result<(), AXError> {
+    let reposition = (current.x, current.y) != (target.x, target.y);
+    let resize = (current.width, current.height) != (target.width, target.height);
+    // Do not move a fixed-size window if it cannot fill the display.
+    if (resize && !settable(element, ns_string!("AXSize"))?)
+        || (reposition && !settable(element, ns_string!("AXPosition"))?)
+    {
+        return Err(AXError::ActionUnsupported);
+    }
+    if reposition {
+        perform(
+            element,
+            WindowAction::Move {
+                x: target.x,
+                y: target.y,
+            },
+        )?;
+    }
+    if resize {
+        perform(
+            element,
+            WindowAction::Resize {
+                width: target.width,
+                height: target.height,
+            },
+        )?;
     }
     Ok(())
 }
@@ -347,9 +381,7 @@ pub(crate) fn perform(element: &AXUIElement, action: WindowAction) -> Result<(),
             }
             Move { .. } | Resize { .. } => return Err(AXError::IllegalArgument),
             Raise => return check(element.perform_action(ns_string!("AXRaise").as_ref())),
-            Minimize(minimized)
-                if !minimized || settable(element, ns_string!("AXMinimized")).unwrap_or(false) =>
-            {
+            Minimize(minimized) if !minimized || settable(element, ns_string!("AXMinimized"))? => {
                 return check(element.set_attribute_value(
                     ns_string!("AXMinimized").as_ref(),
                     CFBoolean::new(minimized).as_ref(),

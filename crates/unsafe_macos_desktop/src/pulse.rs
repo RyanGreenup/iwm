@@ -2,7 +2,8 @@
 
 use std::time::Duration;
 
-use crate::{FocusPulse, Rect};
+use crate::FocusPulse;
+use crate::screen::flip_y;
 
 const DURATION: Duration = Duration::from_millis(400);
 
@@ -10,17 +11,6 @@ const DURATION: Duration = Duration::from_millis(400);
 // establish a change and must not prevent activation.
 pub(crate) fn should_show(pulse: FocusPulse, was_focused: impl FnOnce() -> Option<bool>) -> bool {
     pulse == FocusPulse::On && was_focused() == Some(false)
-}
-
-// AX counts down from the primary screen's top. AppKit counts up from its bottom.
-fn panel_frame(frame: Rect, primary_height: f64) -> Option<Rect> {
-    let y = primary_height - frame.y - frame.height;
-    (frame.x.is_finite()
-        && y.is_finite()
-        && frame.width.is_finite()
-        && frame.width > 0.0
-        && frame.height > 0.0)
-        .then_some(Rect { y, ..frame })
 }
 
 fn opacity(elapsed: Duration) -> Option<f64> {
@@ -51,7 +41,8 @@ mod native {
     };
     use objc2_foundation::{NSOperationQueue, NSPoint, NSRect, NSSize, NSTimer};
 
-    use super::{Rect, opacity, panel_frame};
+    use super::{flip_y, opacity};
+    use crate::Rect;
 
     // A later focus request supersedes both queued and visible pulses.
     static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -82,7 +73,7 @@ mod native {
         let Some(primary) = NSScreen::screens(mtm).firstObject() else {
             return;
         };
-        let Some(frame) = panel_frame(frame, primary.frame().size.height) else {
+        let Some(frame) = flip_y(frame, primary.frame().size.height) else {
             return;
         };
         let size = NSSize::new(frame.width, frame.height);
@@ -140,6 +131,7 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Rect;
 
     #[test]
     fn feedback_requires_a_change_and_opt_out_skips_the_probe() {
@@ -169,9 +161,9 @@ mod tests {
             width: 600.0,
             height: 200.0,
         };
-        assert_eq!(panel_frame(frame, 900.0), Some(Rect { y: 1000.0, ..frame }));
+        assert_eq!(flip_y(frame, 900.0), Some(Rect { y: 1000.0, ..frame }));
         assert_eq!(
-            panel_frame(
+            flip_y(
                 Rect {
                     width: 0.0,
                     ..frame

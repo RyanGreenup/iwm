@@ -10,7 +10,6 @@ use macos_desktop::{Application, Snapshot, WindowId};
 use macos_desktop::{Desktop, FocusPulse, WindowError};
 
 use crate::animation::{Animation, Easing};
-#[cfg(any(target_os = "macos", test))]
 use crate::hotkeys::Command;
 use crate::{FocusKind, Window, WindowState};
 
@@ -30,6 +29,34 @@ pub struct Workspace {
     pub master_ratio: f64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Motion {
+    Move,
+    FineResize,
+    LargeResize,
+}
+
+/// Plan the unconstrained destination. Only the live manager animates the change.
+pub(crate) fn plan(command: Command, frame: macos_desktop::Rect) -> (macos_desktop::Rect, Motion) {
+    const FINE_STEP: f64 = 20.0;
+    let large_step = |dimension: f64| (dimension * 0.25).max(2.0 * FINE_STEP);
+    let resize = |delta: f64, motion| {
+        let width = (frame.width + delta).max(1.0);
+        (macos_desktop::Rect { width, ..frame }, motion)
+    };
+    let move_to = |x, y| (macos_desktop::Rect { x, y, ..frame }, Motion::Move);
+    match command {
+        Command::ResizeLeft => resize(-FINE_STEP, Motion::FineResize),
+        Command::ResizeRight => resize(FINE_STEP, Motion::FineResize),
+        Command::ResizeLeftLarge => resize(-large_step(frame.width), Motion::LargeResize),
+        Command::ResizeRightLarge => resize(large_step(frame.width), Motion::LargeResize),
+        Command::MoveLeft => move_to(frame.x - large_step(frame.width), frame.y),
+        Command::MoveDown => move_to(frame.x, frame.y + large_step(frame.height)),
+        Command::MoveUp => move_to(frame.x, frame.y - large_step(frame.height)),
+        Command::MoveRight => move_to(frame.x + large_step(frame.width), frame.y),
+    }
+}
+
 #[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug)]
 enum Change {
@@ -47,12 +74,6 @@ struct Transition {
 
 #[cfg(any(target_os = "macos", test))]
 impl Transition {
-    const FINE_STEP: f64 = 20.0;
-
-    fn large_step(dimension: f64) -> f64 {
-        (dimension * 0.25).max(2.0 * Self::FINE_STEP)
-    }
-
     fn move_to(
         window: &macos_desktop::Window,
         x: f64,
@@ -117,6 +138,81 @@ impl Transition {
             Ok(())
         })
     }
+}
+
+/// One window's part of a layout change.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Placement {
+    id: WindowId,
+    from: macos_desktop::Rect,
+    to: macos_desktop::Rect,
+}
+
+/// Standard windows that are visible and accept both a position and a size.
+#[cfg(any(target_os = "macos", test))]
+fn tileable(window: &macos_desktop::Window) -> Option<macos_desktop::Rect> {
+    let required =
+        macos_desktop::WindowCapabilities::MOVE | macos_desktop::WindowCapabilities::RESIZE;
+    // Quartz reports windows of hidden apps and other Spaces as off screen.
+    let visible = window.minimized != Some(true)
+        && window.quartz.as_ref().is_none_or(|quartz| quartz.on_screen);
+    let standard = window.subrole.as_deref() == Some("AXStandardWindow");
+    (visible && standard && window.capabilities.contains(required))
+        .then_some(window.frame)
+        .flatten()
+}
+
+/// Animate all windows together. A window that rejects a write keeps its last
+/// frame while the others finish. Return the first rejection.
+#[cfg(any(target_os = "macos", test))]
+fn apply_placements<E>(
+    mut placements: Vec<Placement>,
+    animation: Animation,
+    mut perform: impl FnMut(WindowId, WindowAction) -> Result<(), E>,
+) -> Result<(), E> {
+    placements.retain(|placement| placement.from != placement.to);
+    if placements.is_empty() {
+        return Ok(());
+    }
+    let mut rejection = None;
+    animation.animate(|_, progress| {
+        // The snapshot already describes the starting frames.
+        if progress <= 0.0 {
+            return;
+        }
+        let done = progress >= 1.0;
+        let interpolate = |from: f64, to: f64| {
+            if done {
+                to
+            } else {
+                from + (to - from) * progress
+            }
+        };
+        placements.retain(|&Placement { id, from, to }| {
+            let resize = WindowAction::Resize {
+                width: interpolate(from.width, to.width),
+                height: interpolate(from.height, to.height),
+            };
+            let reposition = WindowAction::Move {
+                x: interpolate(from.x, to.x),
+                y: interpolate(from.y, to.y),
+            };
+            let mut result = perform(id, resize).and_then(|()| perform(id, reposition));
+            // macOS can limit a size to the display at the old position.
+            if done && result.is_ok() {
+                result = perform(id, resize);
+            }
+            match result {
+                Ok(()) => true,
+                Err(error) => {
+                    rejection.get_or_insert(error);
+                    false
+                }
+            }
+        });
+    });
+    rejection.map_or(Ok(()), Err)
 }
 
 #[derive(Debug)]
@@ -217,6 +313,104 @@ impl Manager {
         self.refresh()
     }
 
+    /// Minimize a window from this manager's observations and refresh the snapshot.
+    ///
+    /// # Errors
+    /// Returns an error if the window is unavailable, minimization fails or refresh fails.
+    #[cfg(target_os = "macos")]
+    pub fn minimize_window(&mut self, id: WindowId) -> Result<(), WindowError> {
+        self.desktop.minimize_window(id)?;
+        self.refresh()
+    }
+
+    /// Restore a minimized window and fill its display's usable area. Then refresh the snapshot.
+    /// Call on the main thread or while the main event loop runs.
+    ///
+    /// # Errors
+    /// Returns an error if the window cannot move or resize, or if display lookup or refresh fails.
+    #[cfg(target_os = "macos")]
+    pub fn maximize_window(&mut self, id: WindowId) -> Result<(), WindowError> {
+        self.desktop.maximize_window(id)?;
+        self.refresh()
+    }
+
+    /// Minimize the window with keyboard focus in a fresh snapshot.
+    ///
+    /// # Errors
+    /// Returns an error if focus is unknown, the snapshot fails or the app rejects the request.
+    #[cfg(target_os = "macos")]
+    pub fn minimize_focused(&mut self) -> Result<(), WindowError> {
+        self.refresh()?;
+        self.minimize_window(self.focused.ok_or(WindowError::NoFocusedWindow)?)
+    }
+
+    /// Fill the usable display area with the window that has keyboard focus.
+    ///
+    /// # Errors
+    /// Returns an error if focus is unknown, the snapshot fails or maximization fails.
+    #[cfg(target_os = "macos")]
+    pub fn maximize_focused(&mut self) -> Result<(), WindowError> {
+        self.refresh()?;
+        self.maximize_window(self.focused.ok_or(WindowError::NoFocusedWindow)?)
+    }
+
+    /// Arrange every visible standard window that can move and resize in the active
+    /// workspace's layout. Each window stays on the display that holds most of it.
+    /// The focused window takes the first tile.
+    /// Call on the main thread or while the main event loop runs.
+    ///
+    /// # Errors
+    /// Returns an error if the snapshot or a display lookup fails. If a window rejects
+    /// a change, the other windows still finish and the first rejection is returned.
+    #[cfg(target_os = "macos")]
+    pub fn apply_layout(&mut self) -> Result<(), WindowError> {
+        self.refresh()?;
+        let placements = self.placements(Desktop::usable_frame)?;
+        apply_placements(placements, self.move_animation, |id, action| {
+            self.desktop.perform(id, action)
+        })
+    }
+
+    /// Group tileable windows by the usable area of their display, most recent focus first.
+    #[cfg(any(target_os = "macos", test))]
+    fn placements<E>(
+        &self,
+        mut usable: impl FnMut(macos_desktop::Rect) -> Result<macos_desktop::Rect, E>,
+    ) -> Result<Vec<Placement>, E> {
+        // IDs increase in snapshot order, which keeps repeated layouts stable.
+        let mut rest: Vec<_> = self
+            .windows
+            .keys()
+            .filter(|id| !self.focus_history.contains(id))
+            .copied()
+            .collect();
+        rest.sort_unstable_by_key(|id| id.0);
+        let mut displays: Vec<(macos_desktop::Rect, Vec<_>)> = Vec::new();
+        for id in self.focus_history.iter().copied().chain(rest) {
+            let Some(from) = self.windows.get(&id).and_then(tileable) else {
+                continue;
+            };
+            let area = usable(from)?;
+            match displays.iter_mut().find(|(known, _)| *known == area) {
+                Some((_, group)) => group.push((id, from)),
+                None => displays.push((area, vec![(id, from)])),
+            }
+        }
+        let ratio = self.active_workspace.master_ratio;
+        Ok(displays
+            .into_iter()
+            .flat_map(|(area, group)| {
+                let tiles = match self.active_workspace.layout {
+                    Layout::Fibonacci => crate::layout::fibonacci(area, group.len(), ratio),
+                };
+                group
+                    .into_iter()
+                    .zip(tiles)
+                    .map(|((id, from), to)| Placement { id, from, to })
+            })
+            .collect())
+    }
+
     /// Take a fresh snapshot for each command, including key repeats.
     ///
     /// # Errors
@@ -247,40 +441,20 @@ impl Manager {
 
     #[cfg(any(target_os = "macos", test))]
     fn action_for(&self, command: Command) -> Option<Transition> {
-        use Command::{
-            MoveDown, MoveLeft, MoveRight, MoveUp, ResizeLeft, ResizeLeftLarge, ResizeRight,
-            ResizeRightLarge,
-        };
-
         let window = self.focused()?.observed;
         let frame = window.frame?;
-        let move_to = |x, y| Transition::move_to(window, x, y, self.move_animation);
-        let resize = |points: f64, animation| {
-            Some(Transition {
+        let (target, motion) = plan(command, frame);
+        match motion {
+            Motion::Move => Transition::move_to(window, target.x, target.y, self.move_animation),
+            Motion::FineResize | Motion::LargeResize => Some(Transition {
                 id: window.id,
                 change: Change::Resize {
                     from: frame.width,
-                    to: (frame.width + points).max(1.0),
+                    to: target.width,
                     height: frame.height,
                 },
-                animation,
-            })
-        };
-        match command {
-            ResizeLeft => resize(-Transition::FINE_STEP, None),
-            ResizeRight => resize(Transition::FINE_STEP, None),
-            ResizeLeftLarge => resize(
-                -Transition::large_step(frame.width),
-                Some(self.resize_animation),
-            ),
-            ResizeRightLarge => resize(
-                Transition::large_step(frame.width),
-                Some(self.resize_animation),
-            ),
-            MoveLeft => move_to(frame.x - Transition::large_step(frame.width), frame.y),
-            MoveDown => move_to(frame.x, frame.y + Transition::large_step(frame.height)),
-            MoveUp => move_to(frame.x, frame.y - Transition::large_step(frame.height)),
-            MoveRight => move_to(frame.x + Transition::large_step(frame.width), frame.y),
+                animation: matches!(motion, Motion::LargeResize).then_some(self.resize_animation),
+            }),
         }
     }
 
@@ -545,6 +719,114 @@ mod tests {
             height: 400.0,
         });
         focused
+    }
+
+    fn tile(id: u64, focused: bool, x: f64) -> macos_desktop::Window {
+        use macos_desktop::WindowCapabilities;
+
+        let mut tile = window(id, focused);
+        tile.frame = Some(macos_desktop::Rect {
+            x,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+        });
+        tile.subrole = Some("AXStandardWindow".into());
+        tile.capabilities = WindowCapabilities::MOVE | WindowCapabilities::RESIZE;
+        tile
+    }
+
+    #[test]
+    fn layout_tiles_each_display_from_the_focused_window_and_skips_fixed_windows() {
+        use macos_desktop::{Rect, WindowCapabilities};
+
+        let left = Rect {
+            x: 0.0,
+            y: 25.0,
+            width: 1000.0,
+            height: 800.0,
+        };
+        let right = Rect { x: 1000.0, ..left };
+        let mut minimized = tile(3, false, 20.0);
+        minimized.minimized = Some(true);
+        let mut fixed = tile(4, false, 30.0);
+        fixed.capabilities = WindowCapabilities::MOVE;
+        let mut dialog = tile(6, false, 40.0);
+        dialog.subrole = Some("AXDialog".into());
+        let mut manager = Manager::default();
+        manager.update(Snapshot {
+            windows: vec![
+                tile(1, false, 0.0),
+                tile(2, true, 10.0),
+                minimized,
+                fixed,
+                tile(5, false, 1500.0),
+                dialog,
+            ],
+            ..Snapshot::default()
+        });
+
+        let usable = |frame: Rect| Ok::<_, ()>(if frame.x < 1000.0 { left } else { right });
+        let placed: Vec<_> = manager
+            .placements(usable)
+            .unwrap()
+            .into_iter()
+            .map(|placement| (placement.id.0, placement.to))
+            .collect();
+        let half = Rect {
+            width: 500.0,
+            ..left
+        };
+        assert_eq!(
+            placed,
+            [(2, half), (1, Rect { x: 500.0, ..half }), (5, right)]
+        );
+        assert_eq!(manager.placements(|_| Err(7)).unwrap_err(), 7);
+    }
+
+    #[test]
+    fn layout_writes_changed_frames_and_finishes_after_a_rejection() {
+        use macos_desktop::Rect;
+
+        let from = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        let to = Rect {
+            x: 50.0,
+            y: 60.0,
+            width: 300.0,
+            height: 200.0,
+        };
+        let placements = [(1, to), (2, to), (3, from)]
+            .map(|(id, to)| Placement {
+                id: WindowId(id),
+                from,
+                to,
+            })
+            .to_vec();
+        let instant = Animation {
+            duration: Duration::ZERO,
+            easing: Easing::EaseOut,
+        };
+        let mut writes = Vec::new();
+        let result = apply_placements(placements, instant, |id, action| {
+            if id == WindowId(1) {
+                return Err("rejected");
+            }
+            writes.push((id.0, action));
+            Ok(())
+        });
+
+        let resize = WindowAction::Resize {
+            width: 300.0,
+            height: 200.0,
+        };
+        let reposition = WindowAction::Move { x: 50.0, y: 60.0 };
+        assert_eq!(result, Err("rejected"));
+        assert_eq!(writes, [(2, resize), (2, reposition), (2, resize)]);
     }
 
     #[test]

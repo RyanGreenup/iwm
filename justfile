@@ -137,6 +137,8 @@ build sdk=(home_directory() / ".local/share/MacOSX.sdk"):
   export CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=rust-lld
   cargo build --target x86_64-apple-darwin
   cargo build --target aarch64-apple-darwin
+  cargo build --target x86_64-apple-darwin --release
+  cargo build --target aarch64-apple-darwin --release
 
 # Copy the working tree and both debug binaries to ~/Downloads/macos_window_management
 copy-to-mac host="ryan@localhost" port="22220": build

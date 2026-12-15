@@ -1,34 +1,48 @@
 # iWM
 
-Window Manager for Mac
+Control focused windows on macOS. Inspect and replay the default shortcuts on any platform.
 
 ## Usage
 
+Install the binary with `cargo install --path crates/cli` or use `cargo run --` in place of `iwm`.
+
 ```sh
-cargo run -- --help
-cargo run -- config-default > iwm.json
-cargo run -- config-schema > iwm.schema.json
-cargo run -- add 2 3
-cargo run -- add 2 3 --format json    # {"left":2,"right":3,"total":5}
+iwm bindings                  # List shortcuts, modes, repeat behavior and commands
+iwm bindings --json           # Print the binding records in match order
+iwm config default > iwm.json
+iwm config schema > iwm.schema.json
+iwm snapshot                  # Print the current desktop as JSON on macOS
+iwm run                       # Start the default shortcuts on macOS
 ```
 
-The `add` command is the serde example. The library returns a `Sum` that derives
-`Serialize` (`crates/iwm/src/domain.rs`), and the binary selects the
-output format (`crates/cli/src/main.rs`).
-
-Install the binary with `cargo install --path crates/cli`. Shell completions:
+Shell completions:
 
 ```sh
 iwm completions bash > ~/.local/share/bash-completion/completions/iwm
 ```
 
-### Move the focused window on macOS
+### Control the focused window on macOS
+
+```sh
+iwm move left                 # left, down, up or right
+iwm move -12.5 200            # Absolute position
+iwm resize left               # Shrink by 20 points
+iwm resize right --large      # Widen by 25%, at least 40 points
+iwm minimize                  # Send the window to the Dock
+iwm maximize                  # Fill the usable display area
+```
+
+These commands act on the window that has keyboard focus, usually Terminal.
+They do not require `iwm run`. Add `-v` to print snapshot timings to stderr.
+
+`iwm maximize` uses the display that contains the largest part of the window.
+It leaves room for the menu bar and Dock. It does not enter full screen.
+If you run the command again, the window stays maximized.
 
 `iwm move 200 200` moves the window's top-left corner to `(200, 200)` without
 resizing it. Coordinates are in points from the primary display's top-left
 corner. Positive x goes right and positive y goes down. The command accepts
-negative and fractional coordinates. It moves the window that has focus at
-snapshot time, usually Terminal.
+negative and fractional coordinates.
 
 For keyboard shortcuts, run `iwm run`. Press Control+Option+H, J, K or L
 to move left, down, up or right. Each press moves the window by a quarter of
@@ -36,6 +50,41 @@ its width or height, with a minimum of 40 points.
 
 To enter move mode, press Control+Option+M. Then use H, J, K or L without
 modifiers. Press Escape to return to normal mode.
+
+Press Command+R to enter resize mode. H shrinks the window and L widens it.
+Hold either key for repeated 20-point steps. Add Shift for one large step.
+Press Escape to return to normal mode.
+
+### Tile all windows on macOS
+
+```sh
+iwm layout fibonacci          # Arrange the windows of each display in a spiral
+```
+
+The focused window takes the left half of its display's usable area. The next
+window takes the top half of the remaining space, the next one the right half,
+then the bottom half, and so on clockwise. The last window takes the space
+that remains. One window fills the usable area.
+
+Each window stays on the display that contains the largest part of it. Every
+display gets its own spiral. The command skips minimized windows, windows of
+hidden apps, dialogs, panels and windows that cannot move or resize. An app
+that enforces a minimum window size can overlap its neighbors.
+
+If a window rejects the change, the other windows still move and the command
+exits with an error.
+
+### Replay shortcuts without a desktop
+
+```sh
+iwm simulate --frame 100,200,800,400 ctrl+option+m h escape cmd+r shift+l
+```
+
+The frame contains x, y, width and height in points. It defaults to `0,0,800,600`.
+Each argument represents one press and release. Replay starts in Normal mode.
+The JSON trace shows the shortcut, action, mode and destination after each press.
+An unbound key has a `null` action. Caps Lock records an Escape press without
+sending it to the keyboard. Replay skips animation and macOS window constraints.
 
 ## Layout
 

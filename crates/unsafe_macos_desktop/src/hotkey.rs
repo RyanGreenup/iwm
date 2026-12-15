@@ -82,6 +82,22 @@ impl<M, C> Binding<M, C> {
         }
     }
 
+    /// Find the first binding for a logical key after any physical remaps.
+    pub fn find(
+        rules: &[Self],
+        mode: M,
+        key: KeyCode,
+        modifiers: Modifiers,
+    ) -> Option<(usize, &Self)>
+    where
+        M: Copy + PartialEq,
+    {
+        rules
+            .iter()
+            .enumerate()
+            .find(|(_, rule)| rule.mode == mode && rule.key == key && rule.modifiers == modifiers)
+    }
+
     /// Repeat [`Action::Send`] or [`Action::Press`] at the macOS keyboard repeat rate.
     /// Mode switches and Caps Lock changes always run once.
     /// A mode change or a repeat with different modifiers ends repetition until release.
@@ -186,9 +202,7 @@ impl<C: Copy> Bindings<C> {
             return false;
         };
         let logical = self.keymap.key(key);
-        let Some((index, rule)) = self.rules.iter().enumerate().find(|(_, rule)| {
-            rule.mode == mode && rule.key == logical && rule.modifiers == modifiers
-        }) else {
+        let Some((index, rule)) = Binding::find(&self.rules, mode, logical, modifiers) else {
             return false;
         };
         let repeatable = rule.repeat && !matches!(rule.action, Action::SetMode(_));

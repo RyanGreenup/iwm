@@ -18,6 +18,20 @@ macro_rules! keycodes {
         const _: () = { $(assert!($code < KEY_SLOTS);)* };
 
         impl KeyCode {
+            /// Short name for a shortcut, such as `H` or `Escape`.
+            pub fn name(self) -> &'static str {
+                let name = match self {
+                    $(Self::$key => stringify!($key),)*
+                };
+                name.strip_prefix("Ansi").unwrap_or(name)
+            }
+
+            /// Match a shortcut name without regard to ASCII case.
+            pub fn from_name(name: &str) -> Option<Self> {
+                const KEYS: &[KeyCode] = &[$(KeyCode::$key),*];
+                KEYS.iter().copied().find(|key| key.name().eq_ignore_ascii_case(name))
+            }
+
             /// Return the macOS virtual keycode.
             #[must_use]
             pub const fn raw(self) -> u16 {

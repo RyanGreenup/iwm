@@ -28,6 +28,14 @@ pub enum WindowError {
     ActivationRejected(WindowId),
     #[error("macOS did not confirm keyboard focus for window {0:?}")]
     FocusNotConfirmed(WindowId),
+    #[error("no window has keyboard focus")]
+    NoFocusedWindow,
+    #[error("macOS did not report a frame for window {0:?}")]
+    NoWindowFrame(WindowId),
+    #[error("macOS did not confirm the change to the minimized state of window {0:?}")]
+    MinimizeNotConfirmed(WindowId),
+    #[error("the main thread did not respond to the display query within one second")]
+    ScreenQueryTimeout,
     #[error("could not read the focused window's frame")]
     NoFocusedFrame,
     #[error("macOS Accessibility returned error {0}")]
@@ -49,6 +57,41 @@ struct Tracked {
     app: Retained<NSRunningApplication>,
     owner: CFRetained<AXUIElement>,
     element: CFRetained<AXUIElement>,
+}
+
+impl Tracked {
+    fn set_minimized(&self, target: bool) -> Result<(), WindowError> {
+        let current = accessibility::minimized(&self.element)?;
+        if current == Some(target) || (current.is_none() && !target) {
+            return Ok(());
+        }
+        accessibility::perform(&self.element, WindowAction::Minimize(target))?;
+        // Some windows expose only the minimize button, with no state to poll.
+        if current.is_some() {
+            confirm(
+                Duration::from_secs(1),
+                WindowError::MinimizeNotConfirmed(self.id),
+                || Ok(accessibility::minimized(&self.element)? == Some(target)),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn confirm(
+    timeout: Duration,
+    error: WindowError,
+    mut observed: impl FnMut() -> Result<bool, AXError>,
+) -> Result<(), WindowError> {
+    let deadline = Instant::now() + timeout;
+    while !observed()? {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        if Instant::now() >= deadline {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 /// Keep one instance across snapshots. AX identity survives moves and title changes.
@@ -179,6 +222,15 @@ impl Desktop {
             .ok_or(WindowError::UnknownWindow(id))
     }
 
+    fn live_window(&self, id: WindowId) -> Result<&Tracked, WindowError> {
+        let window = self.tracked_window(id)?;
+        if window.app.isTerminated() {
+            return Err(WindowError::UnknownWindow(id));
+        }
+        require_accessibility()?;
+        Ok(window)
+    }
+
     /// Inspect the attributes and actions advertised by a specific window.
     ///
     /// # Errors
@@ -196,6 +248,45 @@ impl Desktop {
             &self.tracked_window(id)?.element,
             action,
         )?)
+    }
+
+    /// Minimize a tracked window without activating its owner.
+    /// If the app reports the minimized state, wait up to one second for confirmation.
+    /// For apps that expose only a button, success means the app accepted the press.
+    ///
+    /// # Errors
+    /// Returns an error for stale IDs, denied access, rejected requests or a timeout.
+    pub fn minimize_window(&self, id: WindowId) -> Result<(), WindowError> {
+        autoreleasepool(|_| self.live_window(id)?.set_minimized(true))
+    }
+
+    /// Restore a minimized window and fill its display's usable area without entering full screen.
+    /// The display with the largest overlap wins. Offscreen windows use the primary display.
+    /// Apps can constrain the requested size, for example to whole rows of text.
+    /// Call on the main thread or while the main event loop runs.
+    ///
+    /// # Errors
+    /// Returns an error if the window or display is unavailable or the app rejects a change.
+    /// A failed resize does not undo a restore or move.
+    pub fn maximize_window(&self, id: WindowId) -> Result<(), WindowError> {
+        autoreleasepool(|_| {
+            let window = self.live_window(id)?;
+            window.set_minimized(false)?;
+            let frame = accessibility::window_frame(&window.element)?
+                .ok_or(WindowError::NoWindowFrame(id))?;
+            let target = crate::screen::usable_frame(frame)?;
+            Ok(accessibility::maximize(&window.element, frame, target)?)
+        })
+    }
+
+    /// The usable area, without the menu bar and Dock, of the display that holds most of `frame`.
+    /// Offscreen frames use the primary display.
+    /// Call on the main thread or while the main event loop runs.
+    ///
+    /// # Errors
+    /// Returns an error if no display is available or the main thread does not answer.
+    pub fn usable_frame(frame: crate::Rect) -> Result<crate::Rect, WindowError> {
+        crate::screen::usable_frame(frame)
     }
 
     /// Restore the tracked window if minimized, activate its owner and request keyboard focus.
@@ -219,11 +310,7 @@ impl Desktop {
                 owner,
                 element,
                 ..
-            } = self.tracked_window(id)?;
-            if app.isTerminated() {
-                return Err(WindowError::UnknownWindow(id));
-            }
-            require_accessibility()?;
+            } = self.live_window(id)?;
             let highlight = pulse::should_show(pulse, || {
                 accessibility::has_global_focus(owner, element)
                     .ok()
@@ -240,16 +327,13 @@ impl Desktop {
             accessibility::focus(element)?;
 
             // AppKit can cache isActive until the next run loop turn.
-            let deadline = Instant::now() + Duration::from_millis(250);
-            while accessibility::has_global_focus(owner, element)? != Some(true) {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                std::thread::sleep(remaining.min(Duration::from_millis(10)));
-                if Instant::now() >= deadline {
-                    return Err(WindowError::FocusNotConfirmed(id));
-                }
-            }
+            confirm(
+                Duration::from_millis(250),
+                WindowError::FocusNotConfirmed(id),
+                || Ok(accessibility::has_global_focus(owner, element)? == Some(true)),
+            )?;
             pulse::show(if highlight {
-                accessibility::window_frame(element)
+                accessibility::window_frame(element).ok().flatten()
             } else {
                 None
             });

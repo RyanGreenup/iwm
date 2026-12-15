@@ -1,115 +1,210 @@
-//! Command line definition.
-//!
-//! Boilerplate example: use the shape, keep the completions, overhaul for
-//! correctness in the application.
+//! Argument grammar for the window manager and the offline shortcut harness.
 
-use std::path::PathBuf;
-
-use clap::{ArgAction, Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
+use iwm::hotkeys::Command as WindowCommand;
+use iwm::{Rect, Shortcut};
 
-/// Environment variable that supplies `--token` when the flag is absent.
-const TOKEN_ENV: &str = "IWM_TOKEN";
-
+/// Control focused macOS windows or inspect shortcuts without a desktop.
 #[derive(Debug, Parser)]
-#[command(version, about, arg_required_else_help = true)]
+#[command(name = "iwm", version, arg_required_else_help = true)]
 pub(crate) struct Cli {
-    /// Example boolean flag shared by all subcommands
-    #[arg(short = 'C', long = "git-dir", global = true)]
-    pub(crate) git_dir: bool,
-
     /// Print snapshot timings to stderr
-    #[arg(short, long, action = ArgAction::Count, global = true)]
-    pub(crate) verbose: u8,
-
-    /// API token, falls back to the environment when the flag is absent
-    #[arg(long, env = TOKEN_ENV, hide_env_values = true, global = true)]
-    pub(crate) token: Option<String>,
-
-    /// Output format for the add command
-    #[arg(long, value_enum, default_value_t = Format::Text, global = true)]
-    pub(crate) format: Format,
+    #[arg(short, long, global = true, overrides_with = "verbose")]
+    pub(crate) verbose: bool,
 
     #[command(subcommand)]
     pub(crate) command: Command,
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
-pub(crate) enum Format {
-    Text,
-    Json,
-}
-
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
-    /// Run the macOS window manager with the default hotkeys
+    /// Run the default keyboard shortcuts on macOS
     Run,
-    /// Print a snapshot of macOS applications and windows as JSON
+    /// Print a macOS desktop snapshot as JSON
     ///
     /// Without Accessibility access, macOS can prompt for approval. The command
     /// prints read-only Quartz metadata until access is granted.
     Snapshot,
-    /// Move the focused window's top-left corner to absolute screen coordinates in points
+    /// Move the focused window by one step or set its top-left position in points
     ///
-    /// The origin is the primary display's top-left corner.
-    /// The command moves the window that has focus at snapshot time, usually Terminal.
+    /// A step is a quarter of the window width or height, with a 40-point minimum.
+    /// Absolute coordinates start at the primary display's top-left corner.
+    /// The command targets the window with focus at snapshot time, usually Terminal.
+    #[command(
+        subcommand_negates_reqs = true,
+        override_usage = "iwm move [OPTIONS] <DIRECTION>\n       iwm move [OPTIONS] <X> <Y>"
+    )]
     Move {
+        #[command(subcommand)]
+        direction: Option<Direction>,
         /// Horizontal position in points, positive to the right
-        #[arg(allow_negative_numbers = true, value_parser = parse_coordinate)]
-        x: f64,
+        #[arg(required = true, allow_negative_numbers = true, value_parser = parse_coordinate)]
+        x: Option<f64>,
         /// Vertical position in points, positive down
-        #[arg(allow_negative_numbers = true, value_parser = parse_coordinate)]
-        y: f64,
+        #[arg(required = true, allow_negative_numbers = true, value_parser = parse_coordinate)]
+        y: Option<f64>,
     },
-    /// Print the default iwm configuration as JSON
-    ConfigDefault,
-    /// Print the JSON Schema for the iwm configuration
-    ConfigSchema,
-    /// Add two numbers
-    Add {
-        /// First number
-        a: u64,
-        /// Second number
-        b: u64,
+    /// Shrink (left) or widen (right) the focused window by 20 points
+    Resize {
+        direction: Horizontal,
+        /// Animate a quarter-width step of at least 40 points instead
+        #[arg(long)]
+        large: bool,
     },
-    /// Push to a remote
-    Push {
-        /// Directory to push
-        dir: PathBuf,
-
-        /// Suppress output
-        #[arg(short, long)]
-        quiet: bool,
+    /// Minimize the focused window to the Dock
+    Minimize,
+    /// Fill the usable area of the focused window's display without entering full screen
+    Maximize,
+    /// Tile every visible standard window that can move and resize
+    ///
+    /// Each window stays on its display and fills part of the usable area.
+    /// The focused window takes the first and largest tile.
+    Layout { layout: Layout },
+    /// List default shortcuts by mode, including mode switches and key presses
+    Bindings {
+        /// Print the binding records as JSON
+        #[arg(long)]
+        json: bool,
     },
-    /// Print shell completions to stdout
-    #[command(hide = true)]
-    Completions {
-        /// Shell to generate completions for
-        shell: Shell,
+    /// Replay shortcuts offline and print the action, mode and frame after each key as JSON
+    ///
+    /// Start in Normal mode. Each argument is a separate press and release.
+    /// Example: iwm simulate ctrl+option+m h escape cmd+r shift+l
+    Simulate {
+        /// Initial window in points. No desktop access or keyboard events.
+        #[arg(long, value_name = "X,Y,WIDTH,HEIGHT", allow_hyphen_values = true, default_value = "0,0,800,600", value_parser = parse_frame)]
+        frame: Rect,
+        #[arg(required = true, value_name = "KEY")]
+        keys: Vec<Shortcut>,
     },
+    /// Print the default configuration or its JSON Schema
+    #[command(subcommand)]
+    Config(Config),
+    /// Generate shell completions
+    Completions { shell: Shell },
 }
 
-fn parse_coordinate(input: &str) -> Result<f64, String> {
+#[derive(Debug, Subcommand)]
+pub(crate) enum Config {
+    /// Print the default configuration as JSON
+    Default,
+    /// Print the JSON Schema for the configuration
+    Schema,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum Direction {
+    /// Move left by a quarter of the window width
+    Left,
+    /// Move down by a quarter of the window height
+    Down,
+    /// Move up by a quarter of the window height
+    Up,
+    /// Move right by a quarter of the window width
+    Right,
+}
+
+impl From<Direction> for WindowCommand {
+    fn from(direction: Direction) -> Self {
+        match direction {
+            Direction::Left => Self::MoveLeft,
+            Direction::Down => Self::MoveDown,
+            Direction::Up => Self::MoveUp,
+            Direction::Right => Self::MoveRight,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub(crate) enum Horizontal {
+    Left,
+    Right,
+}
+
+impl Horizontal {
+    pub(crate) fn resize(self, large: bool) -> WindowCommand {
+        match (self, large) {
+            (Self::Left, false) => WindowCommand::ResizeLeft,
+            (Self::Right, false) => WindowCommand::ResizeRight,
+            (Self::Left, true) => WindowCommand::ResizeLeftLarge,
+            (Self::Right, true) => WindowCommand::ResizeRightLarge,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub(crate) enum Layout {
+    /// Halve the remaining space for each window, clockwise from the left
+    Fibonacci,
+}
+
+impl From<Layout> for iwm::Layout {
+    fn from(layout: Layout) -> Self {
+        match layout {
+            Layout::Fibonacci => Self::Fibonacci,
+        }
+    }
+}
+
+fn parse_coordinate(input: &str) -> Result<f64, &'static str> {
     input
         .parse::<f64>()
         .ok()
         .filter(|value| value.is_finite())
-        .ok_or_else(|| "expected a finite coordinate".into())
+        .ok_or("expected a finite coordinate")
+}
+
+fn parse_frame(input: &str) -> Result<Rect, &'static str> {
+    let mut values = input.split(',');
+    let mut next = || parse_coordinate(values.next().ok_or("expected X,Y,WIDTH,HEIGHT")?);
+    let frame = Rect {
+        x: next()?,
+        y: next()?,
+        width: next()?,
+        height: next()?,
+    };
+    if values.next().is_some() {
+        return Err("expected X,Y,WIDTH,HEIGHT");
+    }
+    if frame.width <= 0.0 || frame.height <= 0.0 {
+        return Err("width and height must be positive");
+    }
+    Ok(frame)
 }
 
 #[cfg(test)]
 mod tests {
-    use clap::{CommandFactory, Parser};
+    use clap::CommandFactory;
 
-    use super::{Cli, Command};
+    use super::*;
 
     #[test]
     fn move_accepts_signed_fractional_coordinates() {
         let cli = Cli::try_parse_from(["iwm", "move", "-12.5", "-30.25"]).unwrap();
-        let Command::Move { x, y } = cli.command else {
-            panic!("expected move");
+        let Command::Move {
+            direction: None,
+            x,
+            y,
+        } = cli.command
+        else {
+            panic!("expected absolute move");
         };
-        assert_eq!((x, y), (-12.5, -30.25));
+        assert_eq!((x, y), (Some(-12.5), Some(-30.25)));
+    }
+
+    #[test]
+    fn verbosity_can_precede_a_move_direction() {
+        let cli = Cli::try_parse_from(["iwm", "move", "-v", "left"]).unwrap();
+        assert!(cli.verbose);
+        assert!(matches!(
+            cli.command,
+            Command::Move {
+                direction: Some(Direction::Left),
+                x: None,
+                y: None
+            }
+        ));
     }
 
     #[test]
