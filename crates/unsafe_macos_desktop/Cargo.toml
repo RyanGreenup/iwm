@@ -18,4 +18,3 @@ objc2-core-foundation.workspace = true
 objc2-app-kit.workspace = true
 objc2-core-graphics.workspace = true
 objc2-application-services.workspace = true
-global-hotkey.workspace = true

@@ -4,14 +4,19 @@
 // crate for real.
 #[cfg(target_os = "macos")]
 mod planned_dependencies {
-    use global_hotkey as _;
     use objc2 as _;
     use objc2_app_kit as _;
     use objc2_application_services as _;
-    use objc2_core_foundation as _;
-    use objc2_core_graphics as _;
     use objc2_foundation as _;
 }
+
+#[cfg(any(target_os = "macos", test))]
+mod hotkey;
+
+#[cfg(any(target_os = "macos", test))]
+pub use hotkey::HotkeyCommand;
+#[cfg(target_os = "macos")]
+pub use hotkey::{HotkeyTap, HotkeyTapError};
 
 pub fn add(left: u64, right: u64) -> u64 {
     left + right

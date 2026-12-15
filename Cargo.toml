@@ -21,7 +21,6 @@ workspace_checks = { path = "crates/workspace_checks" }
 # External crates
 clap = { version = "4.6.9", features = ["derive", "env"] }
 clap_complete = "4.6.12"
-global-hotkey = "0.7.0"
 objc2 = "0.6.5"
 objc2-app-kit = "0.3.2"
 objc2-application-services = "0.3.2"
