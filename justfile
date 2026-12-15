@@ -61,8 +61,52 @@ init:
   rustup target add x86_64-apple-darwin
   rustup target add aarch64-apple-darwin
 
-download-sdk:
+# fetch the newest macOS SDK from the latest osxcross-open-sdk release into `dest`
+download-sdk dest=(home_directory() / ".local/share") flavour="open-sdk":
+  #!/usr/bin/env python3
   # https://github.com/tpoechtrager/osxcross-open-sdk/releases
+  import json, os, re, shutil, sys, tarfile, tempfile, urllib.request
+
+  api = "https://api.github.com/repos/tpoechtrager/osxcross-open-sdk/releases/latest"
+  headers = {"Accept": "application/vnd.github+json", "User-Agent": "download-sdk"}
+  if token := os.environ.get("GITHUB_TOKEN"):
+      headers["Authorization"] = f"Bearer {token}"
+  with urllib.request.urlopen(urllib.request.Request(api, headers=headers)) as resp:
+      release = json.load(resp)
+
+  # Assets look like MacOSX26.5-open-sdk-<tag>.tar.xz; "open-core-sdk" is the
+  # smaller variant. Pick the highest SDK version of the requested flavour.
+  pattern = re.compile(r"MacOSX(\d+(?:\.\d+)*)-{{ flavour }}-.*\.tar\.xz")
+  candidates = []
+  for asset in release["assets"]:
+      if m := pattern.fullmatch(asset["name"]):
+          candidates.append((tuple(map(int, m[1].split("."))), m[1], asset))
+  if not candidates:
+      sys.exit(f"no {{ flavour }} assets in release {release['tag_name']}")
+  _, version, asset = max(candidates, key=lambda c: c[0])
+
+  dest = os.path.expanduser("{{ dest }}")
+  sdk_dir = os.path.join(dest, f"MacOSX{version}.sdk")
+  if os.path.isdir(sdk_dir):
+      print(f"{sdk_dir} already exists ({release['tag_name']}), nothing to do")
+      sys.exit(0)
+
+  print(f"downloading {asset['name']} ({asset['size'] // 1024} KiB)")
+  os.makedirs(dest, exist_ok=True)
+  with tempfile.TemporaryDirectory(dir=dest) as tmp:
+      archive = os.path.join(tmp, asset["name"])
+      with urllib.request.urlopen(asset["browser_download_url"]) as resp, open(archive, "wb") as out:
+          shutil.copyfileobj(resp, out)
+      with tarfile.open(archive) as tar:
+          tar.extractall(tmp, filter="data")
+      extracted = os.path.join(tmp, f"MacOSX{version}.sdk")
+      if not os.path.isdir(extracted):
+          sys.exit(f"{asset['name']} did not contain MacOSX{version}.sdk")
+      os.rename(extracted, sdk_dir)
+
+  print(f"SDK installed at {sdk_dir}")
+  print(f'export SDKROOT="{sdk_dir}"')
+
 build:
   export SDKROOT="$HOME/.local/share/MacOSX26.5.sdk"
   export CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER=rust-lld
