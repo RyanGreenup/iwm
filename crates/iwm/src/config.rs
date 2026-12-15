@@ -59,10 +59,10 @@ impl Default for Config<'_> {
     }
 }
 
-/// Maps keybindings to commands
+/// In resize mode, hold H or L for fine adjustments. Add Shift for a single animated leap.
 pub const BINDINGS: &[Binding<Mode, Command>] = {
     use Action::{Press, Send, SetMode};
-    use Command::{ResizeLeft, ResizeRight};
+    use Command::{ResizeLeft, ResizeLeftLarge, ResizeRight, ResizeRightLarge};
     use KeyCode::{AnsiH as H, AnsiL as L, AnsiR as R, CapsLock, Escape};
     use Mode::{Normal, Resize};
 
@@ -74,6 +74,8 @@ pub const BINDINGS: &[Binding<Mode, Command>] = {
         Binding::new(Normal, none, CapsLock, Press(Escape)),
         Binding::new(Resize, none, H, Send(ResizeLeft)).repeatable(),
         Binding::new(Resize, none, L, Send(ResizeRight)).repeatable(),
+        Binding::new(Resize, Modifiers::SHIFT, H, Send(ResizeLeftLarge)),
+        Binding::new(Resize, Modifiers::SHIFT, L, Send(ResizeRightLarge)),
         Binding::new(Resize, none, Escape, SetMode(Normal)),
     ]
 };

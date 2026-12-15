@@ -37,6 +37,7 @@ struct Resize {
     from: f64,
     to: f64,
     height: f64,
+    animation: Option<Animation>,
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -56,19 +57,24 @@ impl Resize {
         )
     }
 
-    fn animate<E>(
+    fn apply<E>(
         self,
-        animation: Animation,
         mut perform: impl FnMut(WindowId, WindowAction) -> Result<(), E>,
     ) -> Result<(), E> {
         if (self.to - self.from).abs() < f64::EPSILON {
             return Ok(());
         }
+        let mut render = |progress| {
+            let (id, action) = self.frame(progress);
+            perform(id, action)
+        };
+        let Some(animation) = self.animation else {
+            return render(1.0);
+        };
         animation.try_animate(|_, progress| {
-            // The snapshot already describes the first frame.
+            // The snapshot already describes the starting frame.
             if progress > 0.0 {
-                let (id, action) = self.frame(progress);
-                perform(id, action)?;
+                render(progress)?;
             }
             Ok(())
         })
@@ -78,7 +84,7 @@ impl Resize {
 #[derive(Debug)]
 pub struct Manager {
     pub active_workspace: Workspace,
-    /// Set the duration to zero for immediate resizing.
+    /// Only large steps use this animation. Fine adjustments always apply immediately.
     pub resize_animation: Animation,
     pub applications: HashMap<i32, Application>,
     /// Only windows that the most recent snapshot could read.
@@ -164,22 +170,23 @@ impl Manager {
         let resize = self
             .action_for(command)
             .ok_or(WindowError::NoFocusedFrame)?;
-        resize.animate(self.resize_animation, |id, action| {
-            self.desktop.perform(id, action)
-        })
+        resize.apply(|id, action| self.desktop.perform(id, action))
     }
 
     #[cfg(any(target_os = "macos", test))]
     fn action_for(&self, command: Command) -> Option<Resize> {
         const STEP: f64 = 20.0;
+        const LARGE_STEP: f64 = 200.0;
         match command {
-            Command::ResizeLeft => self.resize_by(-STEP),
-            Command::ResizeRight => self.resize_by(STEP),
+            Command::ResizeLeft => self.resize_by(-STEP, None),
+            Command::ResizeRight => self.resize_by(STEP, None),
+            Command::ResizeLeftLarge => self.resize_by(-LARGE_STEP, Some(self.resize_animation)),
+            Command::ResizeRightLarge => self.resize_by(LARGE_STEP, Some(self.resize_animation)),
         }
     }
 
     #[cfg(any(target_os = "macos", test))]
-    fn resize_by(&self, points: f64) -> Option<Resize> {
+    fn resize_by(&self, points: f64, animation: Option<Animation>) -> Option<Resize> {
         let window = self.focused()?.observed;
         let frame = window.frame?;
         Some(Resize {
@@ -187,6 +194,7 @@ impl Manager {
             from: frame.width,
             to: (frame.width + points).max(1.0),
             height: frame.height,
+            animation,
         })
     }
 
@@ -384,11 +392,11 @@ mod tests {
     }
 
     #[test]
-    fn resize_interpolates_both_directions_and_stops_on_a_rejected_frame() {
+    fn fine_resizes_write_only_the_destination() {
         let mut manager = Manager::default();
         let mut focused = window(1, true);
         focused.frame = Some(macos_desktop::Rect {
-            width: 100.0,
+            width: 400.0,
             height: 200.0,
             ..macos_desktop::Rect::default()
         });
@@ -396,7 +404,46 @@ mod tests {
             windows: vec![focused],
             ..Snapshot::default()
         });
-        for (command, midpoint) in [(Command::ResizeLeft, 90.0), (Command::ResizeRight, 110.0)] {
+        for (command, width) in [(Command::ResizeLeft, 380.0), (Command::ResizeRight, 420.0)] {
+            let mut writes = Vec::new();
+            manager
+                .action_for(command)
+                .unwrap()
+                .apply(|id, action| {
+                    writes.push((id, action));
+                    Ok::<_, std::convert::Infallible>(())
+                })
+                .unwrap();
+            assert_eq!(
+                writes,
+                [(
+                    WindowId(1),
+                    WindowAction::Resize {
+                        width,
+                        height: 200.0
+                    }
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn large_resizes_interpolate_both_directions_and_stop_on_a_rejected_frame() {
+        let mut manager = Manager::default();
+        let mut focused = window(1, true);
+        focused.frame = Some(macos_desktop::Rect {
+            width: 400.0,
+            height: 200.0,
+            ..macos_desktop::Rect::default()
+        });
+        manager.update(Snapshot {
+            windows: vec![focused],
+            ..Snapshot::default()
+        });
+        for (command, midpoint) in [
+            (Command::ResizeLeftLarge, 300.0),
+            (Command::ResizeRightLarge, 500.0),
+        ] {
             let resize = manager.action_for(command).unwrap();
             assert_eq!(
                 resize.frame(0.5),
@@ -409,7 +456,7 @@ mod tests {
                 )
             );
             let mut writes = 0;
-            let result = resize.animate(manager.resize_animation, |_, _| {
+            let result = resize.apply(|_, _| {
                 writes += 1;
                 Err("window closed")
             });

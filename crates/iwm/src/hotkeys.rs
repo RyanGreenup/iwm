@@ -19,6 +19,8 @@ pub enum Mode {
 pub enum Command {
     ResizeLeft,
     ResizeRight,
+    ResizeLeftLarge,
+    ResizeRightLarge,
 }
 
 #[cfg(target_os = "macos")]
@@ -157,8 +159,8 @@ mod tests {
             easing: Easing::EaseInOut,
         };
         let events = [
-            HotkeyEvent::Command(Command::ResizeRight),
-            HotkeyEvent::Command(Command::ResizeLeft),
+            HotkeyEvent::Command(Command::ResizeRightLarge),
+            HotkeyEvent::Command(Command::ResizeLeftLarge),
             HotkeyEvent::TapDisabled,
         ];
         let mut frames = Vec::new();
@@ -169,10 +171,10 @@ mod tests {
         assert_eq!(
             frames,
             [
-                (Command::ResizeRight, 0.0),
-                (Command::ResizeRight, 1.0),
-                (Command::ResizeLeft, 0.0),
-                (Command::ResizeLeft, 1.0),
+                (Command::ResizeRightLarge, 0.0),
+                (Command::ResizeRightLarge, 1.0),
+                (Command::ResizeLeftLarge, 0.0),
+                (Command::ResizeLeftLarge, 1.0),
             ]
         );
     }
