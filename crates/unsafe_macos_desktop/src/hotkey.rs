@@ -5,24 +5,26 @@ pub enum HotkeyCommand {
     ResizeRight,
 }
 
+// Dense slots for consumed presses, independent of macOS virtual keycode values.
 #[derive(Clone, Copy)]
 #[repr(u8)]
 enum Key {
-    H = 0x04,
-    R = 0x0f,
-    L = 0x25,
-    Escape = 0x35,
+    H,
+    R,
+    L,
+    Escape,
 }
 
 impl Key {
     #[cfg(target_os = "macos")]
-    fn from_code(code: i64) -> Option<Self> {
-        // macOS virtual key codes identify physical keys, not typed characters.
+    fn from_keycode(code: crate::KeyCode) -> Option<Self> {
+        use crate::KeyCode;
+
         match code {
-            0x04 => Some(Self::H),
-            0x0f => Some(Self::R),
-            0x25 => Some(Self::L),
-            0x35 => Some(Self::Escape),
+            KeyCode::AnsiH => Some(Self::H),
+            KeyCode::AnsiR => Some(Self::R),
+            KeyCode::AnsiL => Some(Self::L),
+            KeyCode::Escape => Some(Self::Escape),
             _ => None,
         }
     }
@@ -117,8 +119,8 @@ mod native {
     };
 
     use super::{Bindings, HotkeyCommand, Key};
+    use crate::KeyCode;
 
-    const CAPS_LOCK_CODE: i64 = 0x39;
     const EVENT_MASK: u64 = (1 << CGEventType::KeyDown.0)
         | (1 << CGEventType::KeyUp.0)
         | (1 << CGEventType::FlagsChanged.0);
@@ -241,8 +243,11 @@ mod native {
         // SAFETY: Quartz owns the keyboard event for the duration of this callback.
         let input = Some(unsafe { event.as_ref() });
         let code = CGEvent::integer_value_field(input, CGEventField::KeyboardEventKeycode);
+        let Some(code) = u16::try_from(code).ok().and_then(KeyCode::from_raw) else {
+            return event.as_ptr();
+        };
         let consumed = if kind == CGEventType::FlagsChanged {
-            if code != CAPS_LOCK_CODE {
+            if code != KeyCode::CapsLock {
                 return event.as_ptr();
             }
             let flags = CGEvent::flags(input);
@@ -250,7 +255,7 @@ mod native {
             drop(bindings);
             // This replaces the delivered event, not the keyboard's Caps Lock latch.
             replace && post_escape(proxy, flags - CGEventFlags::MaskAlphaShift)
-        } else if let Some(key) = Key::from_code(code) {
+        } else if let Some(key) = Key::from_keycode(code) {
             if kind == CGEventType::KeyUp {
                 bindings.key_up(key)
             } else {
@@ -273,7 +278,7 @@ mod native {
     }
 
     fn post_escape(proxy: CGEventTapProxy, flags: CGEventFlags) -> bool {
-        let key = u16::from(Key::Escape as u8);
+        let key = KeyCode::Escape.raw();
         let (Some(down), Some(up)) = (
             CGEvent::new_keyboard_event(None, key, true),
             CGEvent::new_keyboard_event(None, key, false),

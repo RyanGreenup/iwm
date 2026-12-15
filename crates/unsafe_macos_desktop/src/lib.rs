@@ -12,11 +12,14 @@ mod planned_dependencies {
 
 #[cfg(any(target_os = "macos", test))]
 mod hotkey;
+#[path = "hotkeys/keycode_map.rs"]
+mod keycode_map;
 
 #[cfg(any(target_os = "macos", test))]
 pub use hotkey::HotkeyCommand;
 #[cfg(target_os = "macos")]
 pub use hotkey::{HotkeyTap, HotkeyTapError};
+pub use keycode_map::KeyCode;
 
 pub fn add(left: u64, right: u64) -> u64 {
     left + right
