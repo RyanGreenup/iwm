@@ -50,11 +50,22 @@ fn manifest(path: &Path) -> toml::Table {
     fs::read_to_string(path).unwrap().parse().unwrap()
 }
 
-/// Every dependency of a member manifest, with its value.
+/// Every dependency of a member manifest, with its value, including those
+/// under platform tables such as `[target.'cfg(target_os = "macos")'.dependencies]`.
 fn dependencies(manifest: &toml::Table) -> Vec<(&String, &toml::Value)> {
-    DEPENDENCY_TABLES
-        .iter()
-        .filter_map(|table| manifest.get(*table)?.as_table())
+    let platforms = manifest
+        .get("target")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flat_map(toml::Table::values)
+        .filter_map(toml::Value::as_table);
+    std::iter::once(manifest)
+        .chain(platforms)
+        .flat_map(|scope| {
+            DEPENDENCY_TABLES
+                .iter()
+                .filter_map(|table| scope.get(*table)?.as_table())
+        })
         .flatten()
         .collect()
 }
