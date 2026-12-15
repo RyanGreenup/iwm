@@ -278,6 +278,34 @@ pub(crate) fn window(
     })
 }
 
+/// Read what changes during a window's life in one request and keep the rest of `known`.
+///
+/// Returns `None` if the subrole or the minimized state changed. Apps report other
+/// capabilities for a minimized window, so the caller reads the window in full again.
+pub(crate) fn refresh(element: &AXUIElement, known: &Window) -> Result<Option<Window>, AXError> {
+    let [title, subrole, position, size, main, minimized] = read(
+        element,
+        [
+            ns_string!("AXTitle"),
+            ns_string!("AXSubrole"),
+            ns_string!("AXPosition"),
+            ns_string!("AXSize"),
+            ns_string!("AXMain"),
+            ns_string!("AXMinimized"),
+        ],
+    )?;
+    if subrole.text() != known.subrole || minimized.boolean() != known.minimized {
+        return Ok(None);
+    }
+    Ok(Some(Window {
+        title: title.text(),
+        frame: frame(&position, &size),
+        main: main.boolean(),
+        quartz: None,
+        ..known.clone()
+    }))
+}
+
 pub(crate) fn minimized(element: &AXUIElement) -> Result<Option<bool>, AXError> {
     let [value] = read(element, [ns_string!("AXMinimized")])?;
     Ok(value.boolean())

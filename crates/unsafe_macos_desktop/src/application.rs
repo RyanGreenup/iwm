@@ -12,7 +12,7 @@ use objc2_core_foundation::CFRetained;
 use thiserror::Error;
 
 use crate::{
-    Application, FocusPulse, Snapshot, WindowAction, WindowId, WindowInterface, accessibility,
+    Application, FocusPulse, Snapshot, Window, WindowAction, WindowId, WindowInterface, accessibility,
     pulse, quartz_windows,
 };
 
@@ -52,11 +52,22 @@ impl From<AXError> for WindowError {
     }
 }
 
+struct Defer<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for Defer<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
+#[derive(Clone)]
 struct Tracked {
     id: WindowId,
     app: Retained<NSRunningApplication>,
     owner: CFRetained<AXUIElement>,
     element: CFRetained<AXUIElement>,
+    /// The last observation. A later scan reads only what can change.
+    window: Option<Window>,
 }
 
 impl Tracked {
@@ -207,11 +218,15 @@ impl Desktop {
             ..Snapshot::default()
         };
         let mut tracked = Vec::with_capacity(self.tracked.len());
+        let started = Instant::now();
         let records = if quartz_only {
             None
         } else {
             quartz_windows(false)
         };
+        let quartz_time = started.elapsed();
+        let mut ax_time = Duration::ZERO;
+        let mut slowest = (Duration::ZERO, 0);
         let owns_window = |pid| {
             records
                 .as_ref()
@@ -229,6 +244,12 @@ impl Desktop {
             if !regular && !owns_window(pid) && !self.tracked.iter().any(|old| &old.app == app) {
                 return Ok(());
             }
+            let ax_started = Instant::now();
+            let _guard = Defer(|| {
+                let spent = ax_started.elapsed();
+                ax_time += spent;
+                slowest = slowest.max((spent, pid));
+            });
             let owner = accessibility::application(pid);
             let (windows, focus) = match accessibility::windows(&owner) {
                 Ok(pair) => pair,
@@ -237,38 +258,52 @@ impl Desktop {
                     // An unresponsive app is not evidence that its windows closed.
                     for old in self.tracked.iter().filter(|old| &old.app == app) {
                         result.unavailable.push(old.id);
-                        tracked.push(Tracked {
-                            id: old.id,
-                            app: app.clone(),
-                            owner: old.owner.clone(),
-                            element: old.element.clone(),
-                        });
+                        tracked.push(old.clone());
                     }
                     return Ok(());
                 }
             };
             for element in windows {
-                let id = self
+                let known = self
                     .tracked
                     .iter()
-                    .find(|old| &old.app == app && old.element == element)
-                    .map_or_else(
-                        || WindowId(NEXT_ID.fetch_add(1, Ordering::Relaxed)),
-                        |old| old.id,
-                    );
+                    .find(|old| &old.app == app && old.element == element);
+                let id = known.map_or_else(
+                    || WindowId(NEXT_ID.fetch_add(1, Ordering::Relaxed)),
+                    |old| old.id,
+                );
                 let app_focused = focus.as_ref().map(|key| key == &element);
                 let focused = if active { app_focused } else { Some(false) };
-                match accessibility::window(&element, id, pid, focused, app_focused) {
-                    Ok(window) => result.windows.push(window),
+                let read = match known.and_then(|old| old.window.as_ref()) {
+                    Some(window) => accessibility::refresh(&element, window),
+                    None => Ok(None),
+                }
+                .and_then(|refreshed| match refreshed {
+                    Some(window) => Ok(Window {
+                        focused,
+                        app_focused,
+                        ..window
+                    }),
+                    None => accessibility::window(&element, id, pid, focused, app_focused),
+                });
+                let window = match read {
+                    Ok(window) => {
+                        result.windows.push(window.clone());
+                        Some(window)
+                    }
                     Err(AXError::InvalidUIElement) => continue,
                     Err(AXError::APIDisabled) => return Err(WindowError::AccessibilityDenied),
-                    Err(_) => result.unavailable.push(id),
-                }
+                    Err(_) => {
+                        result.unavailable.push(id);
+                        known.and_then(|old| old.window.clone())
+                    }
+                };
                 tracked.push(Tracked {
                     id,
                     app: app.clone(),
                     owner: owner.clone(),
                     element,
+                    window,
                 });
             }
             Ok(())
@@ -286,6 +321,14 @@ impl Desktop {
         }
         if let Some(records) = records {
             result.attach_quartz(records);
+        }
+        if std::env::var_os("IWM_TRACE").is_some() {
+            eprintln!(
+                "TRACE scan total={:?} quartz={quartz_time:?} ax={ax_time:?} slowest_pid={} {:?}",
+                started.elapsed(),
+                slowest.1,
+                slowest.0
+            );
         }
         self.tracked = tracked;
         Ok(result)

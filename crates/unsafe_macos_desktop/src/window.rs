@@ -107,7 +107,7 @@ pub struct Application {
 }
 
 /// Supplementary `WindowServer` data. Never use it to address an AX operation.
-#[derive(Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct QuartzWindow {
     pub id: u32,
     pub pid: i32,
@@ -136,7 +136,7 @@ impl QuartzWindow {
     }
 }
 
-#[derive(Debug, Default, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct Window {
     pub id: WindowId,
     pub pid: i32,
