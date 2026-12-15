@@ -1,14 +1,24 @@
 //! Keyboard shortcuts and optional physical key remaps.
+//!
+//! ```
+//! use iwm::config::Config;
+//!
+//! let schema = schemars::schema_for!(Config<'_>);
+//! let pair = &schema.as_value()["properties"]["remaps"]["items"];
+//! assert_eq!(pair["minItems"], 2);
+//! assert_eq!(pair["maxItems"], 2);
+//! ```
 
 use macos_desktop::{Action, Binding, KeyCode, Modifiers};
 
 use crate::hotkeys::{Command, Mode};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, schemars::JsonSchema)]
 pub struct Config<'a> {
     /// The first matching binding wins.
     pub bindings: &'a [Binding<Mode, Command>],
     /// Physical-to-logical key pairs applied before shortcut matching.
+    #[schemars(default)]
     pub remaps: &'a [(KeyCode, KeyCode)],
 }
 
@@ -27,15 +37,18 @@ impl Default for Config<'_> {
 pub const BINDINGS: &[Binding<Mode, Command>] = {
     use Action::{Press, Send, SetMode};
     use Command::{ResizeLeft, ResizeRight};
-    use KeyCode::{AnsiH, AnsiL, AnsiR, CapsLock, Escape};
+    use KeyCode::{AnsiH as H, AnsiL as L, AnsiR as R, CapsLock, Escape};
     use Mode::{Normal, Resize};
 
+    let wm = Modifiers::COMMAND;
+    let none = Modifiers::NONE;
+
     &[
-        Binding::new(Normal, Modifiers::COMMAND, AnsiR, SetMode(Resize)),
-        Binding::new(Normal, Modifiers::NONE, CapsLock, Press(Escape)),
-        Binding::new(Resize, Modifiers::NONE, AnsiH, Send(ResizeLeft)).repeatable(),
-        Binding::new(Resize, Modifiers::NONE, AnsiL, Send(ResizeRight)).repeatable(),
-        Binding::new(Resize, Modifiers::NONE, Escape, SetMode(Normal)),
+        Binding::new(Normal, wm, R, SetMode(Resize)),
+        Binding::new(Normal, none, CapsLock, Press(Escape)),
+        Binding::new(Resize, none, H, Send(ResizeLeft)).repeatable(),
+        Binding::new(Resize, none, L, Send(ResizeRight)).repeatable(),
+        Binding::new(Resize, none, Escape, SetMode(Normal)),
     ]
 };
 

@@ -7,6 +7,8 @@ publish.workspace = true
 
 [dependencies]
 bitflags.workspace = true
+schemars.workspace = true
+serde.workspace = true
 
 [dev-dependencies]
 workspace_checks.workspace = true

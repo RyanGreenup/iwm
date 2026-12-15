@@ -16,8 +16,10 @@ pub enum HotkeyEvent<C> {
 }
 
 bitflags::bitflags! {
-    /// Shortcut modifiers. Combine them with `|`. Caps Lock does not affect matching.
-    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    /// Combine COMMAND, SHIFT, CONTROL, OPTION and FN with `|`, or use NONE.
+    /// Caps Lock does not affect matching.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, schemars::JsonSchema)]
+    #[schemars(with = "String", example = "COMMAND | SHIFT")]
     pub struct Modifiers: u8 {
         const NONE = 0;
         const COMMAND = 1;
@@ -29,7 +31,7 @@ bitflags::bitflags! {
 }
 
 /// What to do instead of delivering a matching key press.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, schemars::JsonSchema)]
 pub enum Action<M, C> {
     SetMode(M),
     Send(C),
@@ -38,12 +40,13 @@ pub enum Action<M, C> {
 }
 
 /// An exact match on mode, modifiers and key after remapping.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, schemars::JsonSchema)]
 pub struct Binding<M, C> {
     pub mode: M,
     pub modifiers: Modifiers,
     pub key: KeyCode,
     pub action: Action<M, C>,
+    #[schemars(default)]
     pub repeat: bool,
 }
 

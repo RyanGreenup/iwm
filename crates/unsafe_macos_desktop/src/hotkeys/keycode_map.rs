@@ -9,7 +9,7 @@ pub(crate) const KEY_SLOTS: usize = 128;
 macro_rules! keycodes {
     ($($(#[$attr:meta])* $key:ident = $code:literal,)*) => {
         /// A physical key recognized by the macOS SDK.
-        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, schemars::JsonSchema, serde::Serialize)]
         #[repr(u16)]
         pub enum KeyCode {
             $($(#[$attr])* $key = $code,)*
