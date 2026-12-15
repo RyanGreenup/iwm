@@ -20,6 +20,16 @@ pub enum FocusKind {
     Main,
 }
 
+/// Visual feedback for one focus request.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum FocusPulse {
+    /// Briefly outline the newly focused window unless Reduce Motion is on.
+    #[default]
+    On,
+    /// Change focus without an outline.
+    Off,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum WindowAction {
     Move { x: f64, y: f64 },
@@ -168,6 +178,19 @@ impl Window {
     }
 }
 
+// A different frontmost app rules out global focus even if it has no windows.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn global_focus<E>(
+    owner_active: bool,
+    read_window: impl FnOnce() -> Result<Option<bool>, E>,
+) -> Result<Option<bool>, E> {
+    if owner_active {
+        read_window()
+    } else {
+        Ok(Some(false))
+    }
+}
+
 #[derive(Debug, Default, serde::Serialize)]
 pub struct Snapshot {
     /// True when the system has not granted Accessibility access. AX fields are unknown.
@@ -236,6 +259,17 @@ mod tests {
             sharing_state: None,
             in_video_memory: false,
         }
+    }
+
+    #[test]
+    fn a_windowless_frontmost_app_rules_out_focus_in_other_apps() {
+        let no_window = || Ok::<_, ()>(None);
+        assert_eq!(global_focus(false, no_window), Ok(Some(false)));
+        assert_eq!(global_focus(true, no_window), Ok(None));
+        assert_eq!(
+            global_focus(true, || Err("unavailable")),
+            Err("unavailable")
+        );
     }
 
     #[test]

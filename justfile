@@ -137,3 +137,9 @@ build sdk=(home_directory() / ".local/share/MacOSX.sdk"):
   export CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=rust-lld
   cargo build --target x86_64-apple-darwin
   cargo build --target aarch64-apple-darwin
+
+# Copy the working tree to ~/Downloads/macos_window_management on the Mac
+copy-to-mac host="ryan@localhost" port="22220":
+  rsync -a --exclude-from=.gitignore --exclude='.git' --exclude='.env*' \
+    --exclude='.aws' --exclude='.codex' -e 'ssh -p {{ port }}' \
+    ./ '{{ host }}:Downloads/macos_window_management/'

@@ -8,6 +8,8 @@ mod cursor;
 mod hotkey;
 #[path = "hotkeys/keycode_map.rs"]
 mod keycode_map;
+#[cfg(any(target_os = "macos", test))]
+mod pulse;
 #[cfg(target_os = "macos")]
 mod quartz;
 #[path = "hotkeys/remap.rs"]
@@ -31,8 +33,8 @@ pub use keycode_map::KeyCode;
 pub use quartz::quartz_windows;
 pub use remap::validate_remaps;
 pub use window::{
-    Application, FocusKind, QuartzWindow, Rect, Snapshot, Window, WindowAction, WindowCapabilities,
-    WindowId,
+    Application, FocusKind, FocusPulse, QuartzWindow, Rect, Snapshot, Window, WindowAction,
+    WindowCapabilities, WindowId,
 };
 
 pub fn add(left: u64, right: u64) -> u64 {

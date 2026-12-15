@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use objc2::rc::{Retained, autoreleasepool};
@@ -8,11 +9,11 @@ use objc2_app_kit::{
 };
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement};
 use objc2_core_foundation::CFRetained;
-use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 use thiserror::Error;
 
 use crate::{
-    Application, Snapshot, WindowAction, WindowId, WindowInterface, accessibility, quartz_windows,
+    Application, FocusPulse, Snapshot, WindowAction, WindowId, WindowInterface, accessibility,
+    pulse, quartz_windows,
 };
 
 #[derive(Debug, Error)]
@@ -46,6 +47,7 @@ impl From<AXError> for WindowError {
 struct Tracked {
     id: WindowId,
     app: Retained<NSRunningApplication>,
+    owner: CFRetained<AXUIElement>,
     element: CFRetained<AXUIElement>,
 }
 
@@ -96,19 +98,62 @@ impl Desktop {
 
     fn scan(&mut self, quartz_only: bool) -> Result<Snapshot, WindowError> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-        // NSRunningApplication is thread-safe, but its property reads can block.
-        // Keep AX handles on this thread and preserve NSWorkspace enumeration order.
-        let (apps, applications): (Vec<_>, Vec<_>) = NSWorkspace::sharedWorkspace()
-            .runningApplications()
-            .to_vec()
-            .into_par_iter()
-            .filter_map(|app| autoreleasepool(|_| Application::read(&app).map(|info| (app, info))))
-            .unzip();
         let mut result = Snapshot {
             quartz_only,
-            applications,
             ..Snapshot::default()
         };
+        let mut tracked = Vec::with_capacity(self.tracked.len());
+        for_each_application(|app, info| {
+            let pid = info.pid;
+            let active = info.active;
+            result.applications.push(info);
+            if quartz_only {
+                return Ok(());
+            }
+            let owner = accessibility::application(pid);
+            let (windows, focus) = match accessibility::windows(&owner) {
+                Ok(pair) => pair,
+                Err(AXError::APIDisabled) => return Err(WindowError::AccessibilityDenied),
+                Err(_) => {
+                    // An unresponsive app is not evidence that its windows closed.
+                    for old in self.tracked.iter().filter(|old| &old.app == app) {
+                        result.unavailable.push(old.id);
+                        tracked.push(Tracked {
+                            id: old.id,
+                            app: app.clone(),
+                            owner: old.owner.clone(),
+                            element: old.element.clone(),
+                        });
+                    }
+                    return Ok(());
+                }
+            };
+            for element in windows {
+                let id = self
+                    .tracked
+                    .iter()
+                    .find(|old| &old.app == app && old.element == element)
+                    .map_or_else(
+                        || WindowId(NEXT_ID.fetch_add(1, Ordering::Relaxed)),
+                        |old| old.id,
+                    );
+                let app_focused = focus.as_ref().map(|key| key == &element);
+                let focused = if active { app_focused } else { Some(false) };
+                match accessibility::window(&element, id, pid, focused, app_focused) {
+                    Ok(window) => result.windows.push(window),
+                    Err(AXError::InvalidUIElement) => continue,
+                    Err(AXError::APIDisabled) => return Err(WindowError::AccessibilityDenied),
+                    Err(_) => result.unavailable.push(id),
+                }
+                tracked.push(Tracked {
+                    id,
+                    app: app.clone(),
+                    owner: owner.clone(),
+                    element,
+                });
+            }
+            Ok(())
+        })?;
         if quartz_only {
             let records = quartz_windows(false).ok_or(WindowError::NoDesktop)?;
             result.windows = records
@@ -119,53 +164,6 @@ impl Desktop {
                 })
                 .collect();
             return Ok(result);
-        }
-        let mut tracked = Vec::with_capacity(self.tracked.len());
-        for (app, info) in apps.into_iter().zip(&result.applications) {
-            let pid = info.pid;
-            let (windows, focus) = match accessibility::windows(pid) {
-                Ok(pair) => pair,
-                Err(AXError::APIDisabled) => return Err(WindowError::AccessibilityDenied),
-                Err(_) => {
-                    // An unresponsive app is not evidence that its windows closed.
-                    for old in self.tracked.iter().filter(|old| old.app == app) {
-                        result.unavailable.push(old.id);
-                        tracked.push(Tracked {
-                            id: old.id,
-                            app: app.clone(),
-                            element: old.element.clone(),
-                        });
-                    }
-                    continue;
-                }
-            };
-            for element in windows {
-                let id = self
-                    .tracked
-                    .iter()
-                    .find(|old| old.app == app && old.element == element)
-                    .map_or_else(
-                        || WindowId(NEXT_ID.fetch_add(1, Ordering::Relaxed)),
-                        |old| old.id,
-                    );
-                let app_focused = focus.as_ref().map(|key| key == &element);
-                let focused = if info.active {
-                    app_focused
-                } else {
-                    Some(false)
-                };
-                match accessibility::window(&element, id, pid, focused, app_focused) {
-                    Ok(window) => result.windows.push(window),
-                    Err(AXError::InvalidUIElement) => continue,
-                    Err(AXError::APIDisabled) => return Err(WindowError::AccessibilityDenied),
-                    Err(_) => result.unavailable.push(id),
-                }
-                tracked.push(Tracked {
-                    id,
-                    app: app.clone(),
-                    element,
-                });
-            }
         }
         if let Some(records) = quartz_windows(false) {
             result.attach_quartz(records);
@@ -203,6 +201,10 @@ impl Desktop {
     /// Restore the tracked window if minimized, activate its owner and request keyboard focus.
     /// Use an ID from this desktop's snapshot. Run outside the event tap callback.
     ///
+    /// By default, a focus change briefly outlines the window in the system accent color.
+    /// Pass [`FocusPulse::Off`] to skip it. The outline needs a running main event loop
+    /// and a readable window frame. It never delays the return until the animation ends.
+    ///
     /// Accessibility must report this exact window as the active app's focused window.
     /// Polling starts immediately and repeats every 10 ms for up to 250 ms.
     /// Individual Accessibility calls can take longer.
@@ -210,13 +212,23 @@ impl Desktop {
     /// # Errors
     /// Returns an error for stale IDs, denied access, failed requests or unconfirmed focus.
     /// Failure does not undo changes to the window or its owner.
-    pub fn focus_window(&self, id: WindowId) -> Result<(), WindowError> {
+    pub fn focus_window(&self, id: WindowId, pulse: FocusPulse) -> Result<(), WindowError> {
         autoreleasepool(|_| {
-            let Tracked { app, element, .. } = self.tracked_window(id)?;
+            let Tracked {
+                app,
+                owner,
+                element,
+                ..
+            } = self.tracked_window(id)?;
             if app.isTerminated() {
                 return Err(WindowError::UnknownWindow(id));
             }
             require_accessibility()?;
+            let highlight = pulse::should_show(pulse, || {
+                accessibility::has_global_focus(owner, element)
+                    .ok()
+                    .flatten()
+            });
             accessibility::restore_if_minimized(element)?;
             if app.isHidden() && !app.unhide() {
                 return Err(WindowError::ActivationRejected(id));
@@ -229,16 +241,56 @@ impl Desktop {
 
             // AppKit can cache isActive until the next run loop turn.
             let deadline = Instant::now() + Duration::from_millis(250);
-            while !accessibility::has_global_focus(element)? {
+            while accessibility::has_global_focus(owner, element)? != Some(true) {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 std::thread::sleep(remaining.min(Duration::from_millis(10)));
                 if Instant::now() >= deadline {
                     return Err(WindowError::FocusNotConfirmed(id));
                 }
             }
+            pulse::show(if highlight {
+                accessibility::window_frame(element)
+            } else {
+                None
+            });
             Ok(())
         })
     }
+}
+
+// Stream thread-safe AppKit reads to the AX thread in NSWorkspace order.
+// Each worker sends one result per slot, including skipped applications.
+fn for_each_application(
+    mut visit: impl FnMut(&Retained<NSRunningApplication>, Application) -> Result<(), WindowError>,
+) -> Result<(), WindowError> {
+    const WORKERS: usize = 4;
+    let apps = NSWorkspace::sharedWorkspace()
+        .runningApplications()
+        .to_vec();
+    std::thread::scope(|scope| {
+        let mut streams = Vec::with_capacity(WORKERS);
+        for offset in 0..WORKERS.min(apps.len()) {
+            let batch = apps.iter().skip(offset).step_by(WORKERS);
+            let (tx, rx) = mpsc::sync_channel(4);
+            streams.push(rx);
+            scope.spawn(move || {
+                autoreleasepool(|_| {
+                    for app in batch {
+                        let item = Application::read(app).map(|info| (app, info));
+                        if tx.send(item).is_err() {
+                            break;
+                        }
+                    }
+                });
+            });
+        }
+        for rx in streams.iter().cycle().take(apps.len()) {
+            if let Some((app, info)) = rx.recv().expect("application reader exited early") {
+                visit(app, info)?;
+            }
+        }
+        Ok(())
+    })
 }
 
 impl Application {

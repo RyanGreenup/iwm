@@ -21,6 +21,7 @@ workspace_checks = { path = "crates/workspace_checks" }
 
 # External crates
 bitflags = "2.13.2"
+block2 = "0.6.2"
 clap = { version = "4.6.9", features = ["derive", "env"] }
 clap_complete = "4.6.12"
 garde = { version = "0.23.0", features = ["derive"] }
@@ -30,7 +31,6 @@ objc2-application-services = "0.3.2"
 objc2-core-foundation = "0.3.2"
 objc2-core-graphics = "0.3.2"
 objc2-foundation = "0.3.2"
-rayon = "1.12.0"
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"

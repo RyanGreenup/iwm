@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use macos_desktop::WindowAction;
 use macos_desktop::{Application, Snapshot, WindowId};
 #[cfg(target_os = "macos")]
-use macos_desktop::{Desktop, WindowError};
+use macos_desktop::{Desktop, FocusPulse, WindowError};
 
 use crate::animation::{Animation, Easing};
 #[cfg(any(target_os = "macos", test))]
@@ -164,6 +164,8 @@ impl Manager {
 
     /// Focus a window from this manager's observations, then refresh the snapshot.
     /// IDs from a separate `Desktop::inspection_snapshot` do not belong to this manager.
+    /// Use `FocusPulse::default()` to briefly outline the newly focused window,
+    /// or [`FocusPulse::Off`] to skip the pulse. The main event loop runs the animation.
     /// Run outside the event tap callback. Focus confirmation can block for 250 ms
     /// or longer if Accessibility calls take more time.
     ///
@@ -175,8 +177,8 @@ impl Manager {
     /// If activation, confirmation or refresh fails, the snapshot and history stay
     /// unchanged. The desktop can still change.
     #[cfg(target_os = "macos")]
-    pub fn focus_window(&mut self, id: WindowId) -> Result<(), WindowError> {
-        self.desktop.focus_window(id)?;
+    pub fn focus_window(&mut self, id: WindowId, pulse: FocusPulse) -> Result<(), WindowError> {
+        self.desktop.focus_window(id, pulse)?;
         self.refresh()
     }
 
@@ -415,14 +417,14 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(manager.windows[&b].minimized, Some(true));
 
-        manager.focus_window(a)?;
-        manager.focus_window(b)?;
+        manager.focus_window(a, FocusPulse::default())?;
+        manager.focus_window(b, FocusPulse::On)?;
         assert_eq!(manager.windows[&b].minimized, Some(false));
-        manager.focus_window(a)?;
+        manager.focus_window(a, FocusPulse::Off)?;
 
         let before = manager.focused;
         assert!(matches!(
-            manager.focus_window(WindowId(0)),
+            manager.focus_window(WindowId(0), FocusPulse::On),
             Err(WindowError::UnknownWindow(WindowId(0)))
         ));
         assert_eq!(manager.focused, before);

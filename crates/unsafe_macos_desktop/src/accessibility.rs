@@ -109,11 +109,14 @@ pub(crate) fn interface(element: &AXUIElement) -> Result<WindowInterface, AXErro
 
 type Element = CFRetained<AXUIElement>;
 
-pub(crate) fn windows(pid: i32) -> Result<(Vec<Element>, Option<Element>), AXError> {
+pub(crate) fn application(pid: i32) -> Element {
     // SAFETY: The PID is from a running application. AX reports a race with exit as an error.
-    let app = unsafe { AXUIElement::new_application(pid) };
+    unsafe { AXUIElement::new_application(pid) }
+}
+
+pub(crate) fn windows(app: &AXUIElement) -> Result<(Vec<Element>, Option<Element>), AXError> {
     let [list, focused] = read(
-        &app,
+        app,
         [ns_string!("AXWindows"), ns_string!("AXFocusedWindow")],
     )?;
     let list = list.get::<CFArray>().ok_or(AXError::NoValue)?;
@@ -145,6 +148,11 @@ fn frame(position: &Value, size: &Value) -> Option<Rect> {
         width: dimensions.width,
         height: dimensions.height,
     })
+}
+
+pub(crate) fn window_frame(element: &AXUIElement) -> Option<Rect> {
+    let [position, size] = read(element, [ns_string!("AXPosition"), ns_string!("AXSize")]).ok()?;
+    frame(&position, &size)
 }
 
 fn settable(element: &AXUIElement, key: &NSString) -> Result<bool, AXError> {
@@ -296,15 +304,22 @@ pub(crate) fn focus(element: &AXUIElement) -> Result<(), AXError> {
     perform(element, WindowAction::Raise)
 }
 
-pub(crate) fn has_global_focus(element: &AXUIElement) -> Result<bool, AXError> {
+pub(crate) fn has_global_focus(
+    owner: &AXUIElement,
+    element: &AXUIElement,
+) -> Result<Option<bool>, AXError> {
     // SAFETY: The system-wide AX element requires no arguments.
     let system = unsafe { AXUIElement::new_system_wide() };
     let [app] = read(&system, [ns_string!("AXFocusedApplication")])?;
     let Some(app) = app.get::<AXUIElement>() else {
-        return Ok(false);
+        return Ok(None);
     };
-    let [window] = read(app, [ns_string!("AXFocusedWindow")])?;
-    Ok(window.get::<AXUIElement>() == Some(element))
+    crate::window::global_focus(app == owner, || {
+        let [window] = read(app, [ns_string!("AXFocusedWindow")])?;
+        Ok(window
+            .get::<AXUIElement>()
+            .map(|focused| focused == element))
+    })
 }
 
 pub(crate) fn perform(element: &AXUIElement, action: WindowAction) -> Result<(), AXError> {
