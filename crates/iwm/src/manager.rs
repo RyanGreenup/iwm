@@ -7,7 +7,7 @@ use macos_desktop::{Application, Snapshot, Window, WindowId};
 #[cfg(target_os = "macos")]
 use macos_desktop::{Desktop, WindowAction, WindowError};
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 use crate::hotkeys::Command;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -112,22 +112,31 @@ impl Manager {
         } else {
             self.refresh()?;
         }
-        let (id, width, height) = self
-            .resize_target(command)
-            .ok_or(WindowError::NoFocusedFrame)?;
+
+        let (id, width, height) = match command {
+            Command::ResizeLeft => self.resize_target_left(),
+            Command::ResizeRight => self.resize_target_right(),
+        }
+        .ok_or(WindowError::NoFocusedFrame)?;
         self.desktop
             .perform(id, WindowAction::Resize { width, height })
     }
 
     #[cfg(any(target_os = "macos", test))]
-    fn resize_target(&self, command: Command) -> Option<(WindowId, f64, f64)> {
+    fn resize_target_right(&self) -> Option<(WindowId, f64, f64)> {
         const STEP: f64 = 20.0;
         let window = &self.focused()?.window;
         let frame = window.frame?;
-        let width = match command {
-            Command::ResizeLeft => (frame.width - STEP).max(1.0),
-            Command::ResizeRight => frame.width + STEP,
-        };
+        let width = frame.width + STEP;
+        Some((window.id, width, frame.height))
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn resize_target_left(&self) -> Option<(WindowId, f64, f64)> {
+        const STEP: f64 = 20.0;
+        let window = &self.focused()?.window;
+        let frame = window.frame?;
+        let width = (frame.width - STEP).max(1.0);
         Some((window.id, width, frame.height))
     }
 
@@ -210,8 +219,8 @@ mod tests {
             windows: vec![window(1, false), focused],
             ..Snapshot::default()
         });
-        let left = manager.resize_target(Command::ResizeLeft).unwrap();
-        let right = manager.resize_target(Command::ResizeRight).unwrap();
+        let left = manager.resize_target_left().unwrap();
+        let right = manager.resize_target_right().unwrap();
         assert_eq!(left, (WindowId(2), 1.0, 400.0));
         assert_eq!(right, (WindowId(2), 30.0, 400.0));
 
@@ -219,7 +228,8 @@ mod tests {
             unavailable: vec![WindowId(2)],
             ..Snapshot::default()
         });
-        assert!(manager.resize_target(Command::ResizeLeft).is_none());
+        assert!(manager.resize_target_left().is_none());
+        assert!(manager.resize_target_right().is_none());
     }
 
     #[test]
