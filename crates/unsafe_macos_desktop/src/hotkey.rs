@@ -4,6 +4,8 @@ use std::sync::mpsc::Sender;
 use crate::KeyCode;
 #[cfg(any(target_os = "macos", test))]
 use crate::keycode_map::KEY_SLOTS;
+#[cfg(any(target_os = "macos", test))]
+use crate::remap::KeyMap;
 
 /// A message from the keyboard tap.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -35,7 +37,7 @@ pub enum Action<M, C> {
     Press(KeyCode),
 }
 
-/// An exact match on mode, modifiers and physical key.
+/// An exact match on mode, modifiers and key after remapping.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Binding<M, C> {
     pub mode: M,
@@ -80,6 +82,7 @@ enum KeyState {
 #[derive(Debug)]
 struct Bindings<C> {
     rules: Vec<Binding<usize, C>>,
+    keymap: KeyMap,
     mode: Option<usize>,
     commands: Sender<HotkeyEvent<C>>,
     keys: [KeyState; KEY_SLOTS],
@@ -90,6 +93,7 @@ struct Bindings<C> {
 impl<C: Copy> Bindings<C> {
     fn new<M: Default + Eq>(
         bindings: impl IntoIterator<Item = Binding<M, C>>,
+        keymap: KeyMap,
         commands: Sender<HotkeyEvent<C>>,
         caps_lock_on: bool,
     ) -> Self {
@@ -122,6 +126,7 @@ impl<C: Copy> Bindings<C> {
             .collect();
         Self {
             rules,
+            keymap,
             mode: Some(0),
             commands,
             keys: [KeyState::Passed; KEY_SLOTS],
@@ -136,6 +141,7 @@ impl<C: Copy> Bindings<C> {
         repeat: bool,
         post: impl FnOnce(KeyCode) -> bool,
     ) -> bool {
+        // Two physical keys can produce the same logical key. Track their releases separately.
         let slot = usize::from(key.raw());
         if repeat {
             let index = match self.keys[slot] {
@@ -156,11 +162,10 @@ impl<C: Copy> Bindings<C> {
         let Some(mode) = self.mode else {
             return false;
         };
-        let Some((index, rule)) =
-            self.rules.iter().enumerate().find(|(_, rule)| {
-                rule.mode == mode && rule.key == key && rule.modifiers == modifiers
-            })
-        else {
+        let logical = self.keymap.key(key);
+        let Some((index, rule)) = self.rules.iter().enumerate().find(|(_, rule)| {
+            rule.mode == mode && rule.key == logical && rule.modifiers == modifiers
+        }) else {
             return false;
         };
         let repeatable = rule.repeat && !matches!(rule.action, Action::SetMode(_));
@@ -258,7 +263,7 @@ mod native {
     };
     use thiserror::Error;
 
-    use super::{Binding, Bindings, HotkeyEvent, Modifiers};
+    use super::{Binding, Bindings, HotkeyEvent, KeyMap, Modifiers};
     use crate::KeyCode;
 
     const EVENT_MASK: u64 = (1 << CGEventType::KeyDown.0)
@@ -268,6 +273,8 @@ mod native {
     /// Why the session event tap could not start.
     #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
     pub enum HotkeyTapError {
+        #[error("invalid remap for {0:?}: use a unique source and map within the same key type")]
+        InvalidRemap(KeyCode),
         #[error("enable Accessibility access for this app in System Settings")]
         AccessibilityDenied,
         #[error("the current thread has no Core Foundation run loop")]
@@ -311,13 +318,33 @@ mod native {
             bindings: impl IntoIterator<Item = Binding<M, C>>,
             commands: Sender<HotkeyEvent<C>>,
         ) -> Result<Self, HotkeyTapError> {
+            Self::install_with_remaps(bindings, &[], commands)
+        }
+
+        /// Install the tap with physical-to-logical keyboard mappings.
+        ///
+        /// The tap translates each keyboard event once, before shortcut matching.
+        /// Apps receive the translated keys and modifiers for shortcuts that pass through.
+        /// Dropping the tap stops translation without changing system preferences.
+        /// Use both directions for swaps. Use [`super::Action::Press`] for Caps Lock.
+        ///
+        /// # Errors
+        ///
+        /// In addition to [`Self::install`] errors, rejects duplicate sources, Caps Lock
+        /// remaps and mappings between modifiers and ordinary keys.
+        pub fn install_with_remaps<M: Default + Eq>(
+            bindings: impl IntoIterator<Item = Binding<M, C>>,
+            remaps: &[(KeyCode, KeyCode)],
+            commands: Sender<HotkeyEvent<C>>,
+        ) -> Result<Self, HotkeyTapError> {
+            let keymap = KeyMap::new(remaps).map_err(HotkeyTapError::InvalidRemap)?;
             // SAFETY: This query takes no pointers and reads the current process's trust status.
             if !unsafe { AXIsProcessTrusted() } {
                 return Err(HotkeyTapError::AccessibilityDenied);
             }
             let run_loop = CFRunLoop::current().ok_or(HotkeyTapError::NoCurrentRunLoop)?;
             let context = Rc::new(Context {
-                bindings: RefCell::new(Bindings::new(bindings, commands, caps_lock_on())),
+                bindings: RefCell::new(Bindings::new(bindings, keymap, commands, caps_lock_on())),
                 port: OnceCell::new(),
             });
             // SAFETY: The guard owns this context until after its source is invalidated.
@@ -433,13 +460,26 @@ mod native {
         // SAFETY: Quartz owns the keyboard event for the duration of this callback.
         let input = Some(unsafe { event.as_ref() });
         let code = CGEvent::integer_value_field(input, CGEventField::KeyboardEventKeycode);
+        // Modifier state travels on every keyboard event, including unknown keycodes.
+        let original = CGEvent::flags(input);
+        let flags = CGEventFlags::from_bits_retain(bindings.keymap.flags(original.bits()));
+        if flags != original {
+            CGEvent::set_flags(input, flags);
+        }
         let Some(code) = u16::try_from(code).ok().and_then(KeyCode::from_raw) else {
             return event.as_ptr();
         };
+        let logical = bindings.keymap.key(code);
+        if logical != code {
+            CGEvent::set_integer_value_field(
+                input,
+                CGEventField::KeyboardEventKeycode,
+                i64::from(logical.raw()),
+            );
+        }
         let consumed = if kind == CGEventType::KeyUp {
             bindings.key_up(code)
         } else {
-            let flags = CGEvent::flags(input);
             if kind == CGEventType::FlagsChanged
                 && (code != KeyCode::CapsLock
                     || !bindings.caps_lock_changed(flags.contains(CGEventFlags::MaskAlphaShift)))
@@ -481,7 +521,7 @@ mod native {
 mod tests {
     use std::sync::mpsc;
 
-    use super::{Action, Binding, Bindings, HotkeyEvent, Modifiers};
+    use super::{Action, Binding, Bindings, HotkeyEvent, KeyMap, Modifiers};
     use crate::KeyCode::{self, AnsiH, AnsiL, AnsiR, CapsLock, Escape, UpArrow};
 
     fn setup() -> (Bindings<char>, mpsc::Receiver<HotkeyEvent<char>>) {
@@ -493,7 +533,29 @@ mod tests {
             Binding::new(true, Modifiers::NONE, Escape, Action::SetMode(false)),
             Binding::new(false, Modifiers::NONE, CapsLock, Action::Press(Escape)),
         ];
-        (Bindings::new(rules, tx, false), rx)
+        (
+            Bindings::new(rules, KeyMap::new(&[]).unwrap(), tx, false),
+            rx,
+        )
+    }
+
+    #[test]
+    fn remapped_keys_match_logical_bindings_but_own_physical_releases() {
+        let (tx, rx) = mpsc::channel();
+        let rules = [Binding::new((), Modifiers::NONE, AnsiH, Action::Send('h')).repeatable()];
+        let map = KeyMap::new(&[(AnsiL, AnsiH)]).unwrap();
+        let mut b = Bindings::new(rules, map, tx, false);
+        assert!(b.key_down(AnsiL, Modifiers::NONE, false, no_post));
+        assert!(b.key_down(AnsiH, Modifiers::NONE, false, no_post));
+        assert!(b.key_up(AnsiH));
+        assert!(b.key_down(AnsiL, Modifiers::NONE, true, no_post));
+        b.recover(false, |code| code == AnsiL.raw());
+        assert!(b.key_up(AnsiL));
+        assert!(!b.key_up(AnsiH));
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [HotkeyEvent::Command('h'); 3]
+        );
     }
 
     fn no_post(key: KeyCode) -> bool {
@@ -508,7 +570,7 @@ mod tests {
             Binding::new((), chord, UpArrow, Action::Send(42)),
             Binding::new((), chord, UpArrow, Action::Send(99)),
         ];
-        let mut b = Bindings::new(rules, tx, false);
+        let mut b = Bindings::new(rules, KeyMap::new(&[]).unwrap(), tx, false);
         assert!(!b.key_down(AnsiR, Modifiers::COMMAND, false, no_post));
         assert!(!b.key_down(UpArrow, Modifiers::CONTROL, false, no_post));
         assert!(!b.key_down(UpArrow, chord | Modifiers::SHIFT, false, no_post));
@@ -527,7 +589,7 @@ mod tests {
             Binding::new(false, Modifiers::COMMAND, AnsiR, Action::SetMode(true)),
             Binding::new(true, Modifiers::COMMAND, AnsiR, Action::Send(1)).repeatable(),
         ];
-        let mut b = Bindings::new(rules, tx, false);
+        let mut b = Bindings::new(rules, KeyMap::new(&[]).unwrap(), tx, false);
         assert!(b.key_down(AnsiR, Modifiers::COMMAND, false, no_post));
         assert!(b.key_down(AnsiR, Modifiers::COMMAND, true, no_post));
         assert!(b.key_up(AnsiR));
@@ -561,7 +623,7 @@ mod tests {
             Binding::new((), Modifiers::NONE, AnsiH, Action::Send('h')).repeatable(),
             Binding::new((), Modifiers::SHIFT, AnsiH, Action::Send('H')).repeatable(),
         ];
-        let mut b = Bindings::new(rules, tx, false);
+        let mut b = Bindings::new(rules, KeyMap::new(&[]).unwrap(), tx, false);
         assert!(b.key_down(AnsiH, Modifiers::NONE, false, no_post));
         assert!(b.key_down(AnsiH, Modifiers::SHIFT, true, no_post));
         assert!(b.key_down(AnsiH, Modifiers::NONE, true, no_post));
@@ -600,7 +662,7 @@ mod tests {
     #[test]
     fn empty_configuration_passes_keys_and_caps_lock_through() {
         let (tx, _rx) = mpsc::channel();
-        let mut b = Bindings::<()>::new::<()>([], tx, false);
+        let mut b = Bindings::<()>::new::<()>([], KeyMap::new(&[]).unwrap(), tx, false);
         assert!(!b.key_down(AnsiR, Modifiers::COMMAND, false, no_post));
         assert!(!b.key_up(AnsiR));
         assert!(!b.key_down(CapsLock, Modifiers::NONE, false, no_post));
@@ -705,7 +767,7 @@ mod tests {
     fn failed_synthetic_press_passes_the_original_key_pair_through() {
         let (tx, _rx) = mpsc::channel();
         let rules = [Binding::new((), Modifiers::NONE, AnsiH, Action::Press(AnsiL)).repeatable()];
-        let mut b = Bindings::<()>::new(rules, tx, false);
+        let mut b = Bindings::<()>::new(rules, KeyMap::new(&[]).unwrap(), tx, false);
         assert!(!b.key_down(AnsiH, Modifiers::NONE, false, |_| false));
         assert!(!b.key_up(AnsiH));
         assert!(b.key_down(AnsiH, Modifiers::NONE, false, |key| key == AnsiL));

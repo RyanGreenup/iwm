@@ -12,6 +12,10 @@ mod planned_dependencies {
 mod hotkey;
 #[path = "hotkeys/keycode_map.rs"]
 mod keycode_map;
+#[cfg(any(target_os = "macos", test))]
+#[path = "hotkeys/remap.rs"]
+mod remap;
+mod runloop;
 
 pub use hotkey::{Action, Binding, HotkeyEvent, Modifiers};
 #[cfg(target_os = "macos")]
