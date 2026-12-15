@@ -77,9 +77,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         Command::Maximize => return Err("iwm maximize requires macOS".into()),
         #[cfg(target_os = "macos")]
         Command::Layout { layout } => {
-            let mut manager = manager(cli.verbose);
-            manager.active_workspace.layout = layout.into();
-            manager.apply_layout()?;
+            println!("{}", manager(cli.verbose).select_layout(layout.into())?);
         }
         #[cfg(not(target_os = "macos"))]
         Command::Layout { .. } => return Err("iwm layout requires macOS".into()),

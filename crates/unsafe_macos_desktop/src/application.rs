@@ -291,7 +291,7 @@ impl Desktop {
         autoreleasepool(|_| {
             let requests: Vec<_> = changes
                 .iter()
-                .map(|&(id, target)| {
+                .map(|&(id, target)| -> Result<_, WindowError> {
                     let window = self.live_window(id)?;
                     Ok((window, target, window.request_minimized(target)?))
                 })

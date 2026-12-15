@@ -16,13 +16,7 @@ use crate::{FocusKind, Tags, Window, WindowState};
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct WorkspaceId(pub String);
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum Layout {
-    #[default]
-    Fibonacci,
-    /// Every tiled window fills the usable area. The focused window is in front.
-    Monocle,
-}
+pub use crate::layout::Layout;
 
 #[derive(Debug)]
 pub struct Workspace {
@@ -398,6 +392,25 @@ impl Manager {
         })
     }
 
+    /// Choose a layout relative to the last one that this method applied, record
+    /// it in `layout::state_path` and arrange the windows as `apply_layout` does.
+    ///
+    /// # Errors
+    /// Returns the `apply_layout` error first. If the windows moved but the layout
+    /// could not be recorded, returns the write error.
+    #[cfg(target_os = "macos")]
+    pub fn select_layout(
+        &mut self,
+        selection: crate::layout::Selection,
+    ) -> Result<Layout, Box<dyn std::error::Error>> {
+        let (layout, recorded) =
+            crate::layout::select(selection, crate::layout::state_path().as_deref());
+        self.active_workspace.layout = layout;
+        self.apply_layout()?;
+        recorded?;
+        Ok(layout)
+    }
+
     /// Group the tiled windows by the usable area of their display, in tiling order.
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn placements<E>(
@@ -416,10 +429,7 @@ impl Manager {
         Ok(displays
             .into_iter()
             .flat_map(|(area, group)| {
-                let tiles = match self.active_workspace.layout {
-                    Layout::Fibonacci => crate::layout::fibonacci(area, group.len(), ratio),
-                    Layout::Monocle => vec![area; group.len()],
-                };
+                let tiles = self.active_workspace.layout.tiles(area, group.len(), ratio);
                 group
                     .into_iter()
                     .zip(tiles)

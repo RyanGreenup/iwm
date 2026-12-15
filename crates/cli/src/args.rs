@@ -3,6 +3,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use iwm::hotkeys::Command as WindowCommand;
+use iwm::layout::Selection;
 use iwm::{Rect, Shortcut};
 
 /// Control focused macOS windows or inspect shortcuts without a desktop.
@@ -59,7 +60,9 @@ pub(crate) enum Command {
     /// Tile every visible standard window that can move and resize
     ///
     /// Each window stays on its display and fills part of the usable area.
-    /// The focused window takes the first and largest tile.
+    /// The focused window takes the first tile. The command prints the name of
+    /// the layout and records it, so `next`, `previous` and `random` continue
+    /// from the last layout applied.
     Layout { layout: Layout },
     /// List default shortcuts by mode, including mode switches and key presses
     Bindings {
@@ -137,13 +140,46 @@ impl Horizontal {
 pub(crate) enum Layout {
     /// Halve the remaining space for each window, clockwise from the left
     Fibonacci,
+    /// Halve the remaining space for each window, toward the bottom right
+    Dwindle,
+    /// Focused window on the left, the others in rows on the right
+    Tall,
+    /// Focused window on top, the others in columns below
+    Wide,
+    /// Focused window in the center, the others in rows on both sides
+    Centered,
+    /// Columns of equal width
+    Columns,
+    /// Rows of equal height
+    Rows,
+    /// Rows and columns of equal size
+    Grid,
+    /// Every window fills the display
+    Monocle,
+    /// The layout after the last one applied, in the order above
+    Next,
+    /// The layout before the last one applied
+    Previous,
+    /// Any layout except the last one applied
+    Random,
 }
 
-impl From<Layout> for iwm::Layout {
+impl From<Layout> for Selection {
     fn from(layout: Layout) -> Self {
-        match layout {
-            Layout::Fibonacci => Self::Fibonacci,
-        }
+        Self::Set(match layout {
+            Layout::Fibonacci => iwm::Layout::Fibonacci,
+            Layout::Dwindle => iwm::Layout::Dwindle,
+            Layout::Tall => iwm::Layout::Tall,
+            Layout::Wide => iwm::Layout::Wide,
+            Layout::Centered => iwm::Layout::Centered,
+            Layout::Columns => iwm::Layout::Columns,
+            Layout::Rows => iwm::Layout::Rows,
+            Layout::Grid => iwm::Layout::Grid,
+            Layout::Monocle => iwm::Layout::Monocle,
+            Layout::Next => return Self::Next,
+            Layout::Previous => return Self::Previous,
+            Layout::Random => return Self::Random,
+        })
     }
 }
 
@@ -205,6 +241,17 @@ mod tests {
                 y: None
             }
         ));
+    }
+
+    #[test]
+    fn every_library_layout_has_a_layout_argument_of_the_same_name() {
+        for expected in iwm::Layout::ALL {
+            let cli = Cli::try_parse_from(["iwm", "layout", expected.name()]).unwrap();
+            let Command::Layout { layout } = cli.command else {
+                panic!("expected layout");
+            };
+            assert_eq!(Selection::from(layout), Selection::Set(expected));
+        }
     }
 
     #[test]

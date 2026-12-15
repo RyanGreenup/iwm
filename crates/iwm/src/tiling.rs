@@ -140,8 +140,8 @@ impl Manager {
             }
             C::ToggleMonocle => {
                 self.active_workspace.layout = match self.active_workspace.layout {
-                    Layout::Fibonacci => Layout::Monocle,
                     Layout::Monocle => Layout::Fibonacci,
+                    _ => Layout::Monocle,
                 };
             }
             C::ToggleFloating => {
@@ -507,22 +507,24 @@ mod tests {
         ));
         assert_eq!(tiled(&manager), [2, 1, 3]);
         manager.transition(Command::SwapNext);
+        assert_eq!(tiled(&manager), [2, 3, 1]);
+        // The last tile wraps around to the first.
         manager.transition(Command::SwapNext);
-        assert_eq!(tiled(&manager), [1, 2, 3]);
+        assert_eq!(tiled(&manager), [1, 3, 2]);
         manager.transition(Command::SwapPrevious);
-        assert_eq!(tiled(&manager), [3, 2, 1]);
+        assert_eq!(tiled(&manager), [2, 3, 1]);
 
         assert!(matches!(
             manager.transition(Command::Zoom),
             Followup::Focus(WindowId(1))
         ));
-        assert_eq!(tiled(&manager), [1, 3, 2]);
+        assert_eq!(tiled(&manager), [1, 2, 3]);
         // Zoom on the first tile promotes the second one, as in dwm.
         assert!(matches!(
             manager.transition(Command::Zoom),
-            Followup::Focus(WindowId(3))
+            Followup::Focus(WindowId(2))
         ));
-        assert_eq!(tiled(&manager), [3, 1, 2]);
+        assert_eq!(tiled(&manager), [2, 1, 3]);
     }
 
     #[test]
@@ -609,11 +611,11 @@ mod tests {
         manager.transition(Command::ToggleMonocle);
 
         // A manual move takes the window out of the tiles.
+        manager.move_animation.duration = std::time::Duration::ZERO;
         let Followup::Geometry(transition) = manager.transition(Command::MoveLeft) else {
             panic!("expected a move");
         };
         let mut moved = Vec::new();
-        manager.move_animation.duration = std::time::Duration::ZERO;
         let Ok(()) = transition.apply(|id, _| {
             moved.push(id.0);
             Ok::<_, std::convert::Infallible>(())

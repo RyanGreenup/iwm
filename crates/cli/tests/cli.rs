@@ -98,7 +98,7 @@ fn invalid_commands_fail_before_any_desktop_access() {
         &["minimize", "left"],
         &["maximize", "--large"],
         &["layout"],
-        &["layout", "grid"],
+        &["layout", "spiral"],
         &["simulate", "unknown"],
         &["simulate", "ctrl+control+m"],
         &["simulate", "--frame", "0,0,0,100", "h"],
@@ -125,6 +125,8 @@ fn one_shot_commands_require_macos() {
         &["minimize"],
         &["maximize"],
         &["layout", "fibonacci"],
+        &["layout", "next"],
+        &["layout", "random"],
     ] {
         let output = cli(args);
         assert_eq!(output.status.code(), Some(1));
