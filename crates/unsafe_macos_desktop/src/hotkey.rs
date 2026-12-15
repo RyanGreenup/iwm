@@ -1,3 +1,5 @@
+use crate::KeyCode;
+
 /// A window action requested by a hotkey.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HotkeyCommand {
@@ -5,32 +7,14 @@ pub enum HotkeyCommand {
     ResizeRight,
 }
 
-// Dense slots for consumed presses, independent of macOS virtual keycode values.
-#[derive(Clone, Copy)]
-#[repr(u8)]
-enum Key {
-    H,
-    R,
-    L,
-    Escape,
-}
-
-impl Key {
-    #[cfg(target_os = "macos")]
-    fn from_keycode(code: crate::KeyCode) -> Option<Self> {
-        use crate::KeyCode;
-
-        match code {
-            KeyCode::AnsiH => Some(Self::H),
-            KeyCode::AnsiR => Some(Self::R),
-            KeyCode::AnsiL => Some(Self::L),
-            KeyCode::Escape => Some(Self::Escape),
-            _ => None,
-        }
-    }
-
-    fn bit(self) -> u64 {
-        1 << self as u8
+// Track only bound keys; raw macOS codes are not bit positions.
+fn consumed_bit(key: KeyCode) -> u8 {
+    match key {
+        KeyCode::AnsiH => 1,
+        KeyCode::AnsiR => 1 << 1,
+        KeyCode::AnsiL => 1 << 2,
+        KeyCode::Escape => 1 << 3,
+        _ => 0,
     }
 }
 
@@ -44,19 +28,19 @@ enum Mode {
 #[derive(Debug, Default)]
 struct Bindings {
     mode: Mode,
-    consumed: u64,
+    consumed: u8,
     caps_lock_on: bool,
 }
 
 impl Bindings {
     fn key_down(
         &mut self,
-        key: Key,
+        key: KeyCode,
         command_held: bool,
         repeat: bool,
         emit: impl FnOnce(HotkeyCommand) -> bool,
     ) -> bool {
-        let bit = key.bit();
+        let bit = consumed_bit(key);
         if self.consumed & bit != 0 {
             return true;
         }
@@ -65,16 +49,16 @@ impl Bindings {
         }
 
         let command = match (&self.mode, key) {
-            (Mode::Normal, Key::R) if command_held => {
+            (Mode::Normal, KeyCode::AnsiR) if command_held => {
                 self.mode = Mode::Resize;
                 None
             }
-            (Mode::Resize, Key::Escape) => {
+            (Mode::Resize, KeyCode::Escape) => {
                 self.mode = Mode::Normal;
                 None
             }
-            (Mode::Resize, Key::H) => Some(HotkeyCommand::ResizeLeft),
-            (Mode::Resize, Key::L) => Some(HotkeyCommand::ResizeRight),
+            (Mode::Resize, KeyCode::AnsiH) => Some(HotkeyCommand::ResizeLeft),
+            (Mode::Resize, KeyCode::AnsiL) => Some(HotkeyCommand::ResizeRight),
             _ => return false,
         };
         if command.is_some_and(|command| !emit(command)) {
@@ -85,8 +69,8 @@ impl Bindings {
         true
     }
 
-    fn key_up(&mut self, key: Key) -> bool {
-        let bit = key.bit();
+    fn key_up(&mut self, key: KeyCode) -> bool {
+        let bit = consumed_bit(key);
         let was_consumed = self.consumed & bit != 0;
         self.consumed &= !bit;
         was_consumed
@@ -118,7 +102,7 @@ mod native {
         CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
     };
 
-    use super::{Bindings, HotkeyCommand, Key};
+    use super::{Bindings, HotkeyCommand, consumed_bit};
     use crate::KeyCode;
 
     const EVENT_MASK: u64 = (1 << CGEventType::KeyDown.0)
@@ -255,19 +239,17 @@ mod native {
             drop(bindings);
             // This replaces the delivered event, not the keyboard's Caps Lock latch.
             replace && post_escape(proxy, flags - CGEventFlags::MaskAlphaShift)
-        } else if let Some(key) = Key::from_keycode(code) {
-            if kind == CGEventType::KeyUp {
-                bindings.key_up(key)
-            } else {
-                let command_held = CGEvent::flags(input).contains(CGEventFlags::MaskCommand);
-                let repeat =
-                    CGEvent::integer_value_field(input, CGEventField::KeyboardEventAutorepeat) != 0;
-                bindings.key_down(key, command_held, repeat, |command| {
-                    context.commands.send(command).is_ok()
-                })
-            }
-        } else {
+        } else if consumed_bit(code) == 0 {
             false
+        } else if kind == CGEventType::KeyUp {
+            bindings.key_up(code)
+        } else {
+            let command_held = CGEvent::flags(input).contains(CGEventFlags::MaskCommand);
+            let repeat =
+                CGEvent::integer_value_field(input, CGEventField::KeyboardEventAutorepeat) != 0;
+            bindings.key_down(code, command_held, repeat, |command| {
+                context.commands.send(command).is_ok()
+            })
         };
 
         if consumed {
@@ -298,40 +280,41 @@ mod native {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bindings, HotkeyCommand, Key};
+    use super::{Bindings, HotkeyCommand};
+    use crate::KeyCode;
 
     #[test]
     fn consumed_keys_keep_their_release_even_after_leaving_resize_mode() {
         let mut bindings = Bindings::default();
         let send_nothing = |command| panic!("unexpected command: {command:?}");
-        assert!(!bindings.key_down(Key::R, false, false, send_nothing));
-        assert!(!bindings.key_up(Key::R));
-        assert!(bindings.key_down(Key::R, true, false, send_nothing));
-        assert!(bindings.key_down(Key::H, false, false, |command| {
+        assert!(!bindings.key_down(KeyCode::AnsiR, false, false, send_nothing));
+        assert!(!bindings.key_up(KeyCode::AnsiR));
+        assert!(bindings.key_down(KeyCode::AnsiR, true, false, send_nothing));
+        assert!(bindings.key_down(KeyCode::AnsiH, false, false, |command| {
             assert_eq!(command, HotkeyCommand::ResizeLeft);
             true
         }));
-        assert!(bindings.key_down(Key::Escape, false, false, send_nothing));
-        assert!(bindings.key_down(Key::H, false, true, send_nothing));
-        for key in [Key::R, Key::H, Key::Escape] {
+        assert!(bindings.key_down(KeyCode::Escape, false, false, send_nothing));
+        assert!(bindings.key_down(KeyCode::AnsiH, false, true, send_nothing));
+        for key in [KeyCode::AnsiR, KeyCode::AnsiH, KeyCode::Escape] {
             assert!(bindings.key_up(key));
         }
-        assert!(!bindings.key_down(Key::H, false, false, send_nothing));
+        assert!(!bindings.key_down(KeyCode::AnsiH, false, false, send_nothing));
     }
 
     #[test]
     fn repeats_of_passed_keys_and_undeliverable_commands_pass_through() {
         let mut bindings = Bindings::default();
         let send_nothing = |command| panic!("unexpected command: {command:?}");
-        assert!(!bindings.key_down(Key::L, false, false, send_nothing));
-        assert!(bindings.key_down(Key::R, true, false, send_nothing));
-        assert!(!bindings.key_down(Key::L, false, true, send_nothing));
-        assert!(!bindings.key_up(Key::L));
-        assert!(!bindings.key_down(Key::L, false, false, |command| {
+        assert!(!bindings.key_down(KeyCode::AnsiL, false, false, send_nothing));
+        assert!(bindings.key_down(KeyCode::AnsiR, true, false, send_nothing));
+        assert!(!bindings.key_down(KeyCode::AnsiL, false, true, send_nothing));
+        assert!(!bindings.key_up(KeyCode::AnsiL));
+        assert!(!bindings.key_down(KeyCode::AnsiL, false, false, |command| {
             assert_eq!(command, HotkeyCommand::ResizeRight);
             false
         }));
-        assert!(!bindings.key_up(Key::L));
+        assert!(!bindings.key_up(KeyCode::AnsiL));
     }
 
     #[test]
@@ -339,9 +322,9 @@ mod tests {
         let mut bindings = Bindings::default();
         assert!(bindings.caps_lock_changed(true));
         assert!(!bindings.caps_lock_changed(true));
-        assert!(bindings.key_down(Key::R, true, false, |_| false));
+        assert!(bindings.key_down(KeyCode::AnsiR, true, false, |_| false));
         assert!(!bindings.caps_lock_changed(false));
-        assert!(bindings.key_down(Key::Escape, false, false, |_| false));
+        assert!(bindings.key_down(KeyCode::Escape, false, false, |_| false));
         assert!(!bindings.caps_lock_changed(false));
         assert!(bindings.caps_lock_changed(true));
     }
