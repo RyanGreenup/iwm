@@ -23,3 +23,4 @@ pub use crate::manager::{Layout, Manager, Workspace, WorkspaceId};
 pub use crate::service::add;
 pub use crate::window::Window;
 pub use crate::window_state::WindowState;
+pub use macos_desktop::FocusKind;

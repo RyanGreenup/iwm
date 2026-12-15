@@ -12,7 +12,7 @@ use macos_desktop::{Desktop, WindowError};
 use crate::animation::{Animation, Easing};
 #[cfg(any(target_os = "macos", test))]
 use crate::hotkeys::Command;
-use crate::{Window, WindowState};
+use crate::{FocusKind, Window, WindowState};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct WorkspaceId(pub String);
@@ -162,6 +162,24 @@ impl Manager {
         Ok(())
     }
 
+    /// Focus a window from this manager's observations, then refresh the snapshot.
+    /// IDs from a separate `Desktop::inspection_snapshot` do not belong to this manager.
+    /// Run outside the event tap callback. Focus confirmation can block for 250 ms
+    /// or longer if Accessibility calls take more time.
+    ///
+    /// The new snapshot is a separate observation. It can lag behind confirmation
+    /// or reflect a later focus change. Call [`Self::refresh`] again after a run loop turn
+    /// if you need a newer observation.
+    ///
+    /// # Errors
+    /// If activation, confirmation or refresh fails, the snapshot and history stay
+    /// unchanged. The desktop can still change.
+    #[cfg(target_os = "macos")]
+    pub fn focus_window(&mut self, id: WindowId) -> Result<(), WindowError> {
+        self.desktop.focus_window(id)?;
+        self.refresh()
+    }
+
     /// Take a fresh snapshot for each command, including key repeats.
     ///
     /// # Errors
@@ -215,7 +233,7 @@ impl Manager {
             if self.windows.get(&id) != Some(window) {
                 state.updated_at = now;
             }
-            if window.focused == Some(true) {
+            if window.is_focused(FocusKind::Global) == Some(true) {
                 focused = Some(id);
             }
         }
@@ -304,6 +322,7 @@ mod tests {
         use macos_desktop::WindowCapabilities;
 
         let mut focused = window(1, true);
+        focused.app_focused = Some(true);
         focused.title = Some("first\nsecond".into());
         focused.capabilities = WindowCapabilities::MOVE | WindowCapabilities::RESIZE;
         let snapshot = Snapshot {
@@ -315,10 +334,104 @@ mod tests {
         let output = serde_json::to_string_pretty(&snapshot).unwrap();
         let json: serde_json::Value = serde_json::from_str(&output).unwrap();
         assert_eq!(json["windows"][0]["focused"], true);
+        assert_eq!(json["windows"][0]["app_focused"], true);
         assert_eq!(json["windows"][0]["title"], "first\nsecond");
         assert_eq!(json["windows"][0]["frame"], serde_json::Value::Null);
         assert_eq!(json["windows"][0]["capabilities"], "MOVE | RESIZE");
         assert_eq!(json["unavailable"][0], 2);
+    }
+
+    #[test]
+    fn only_global_focus_selects_the_current_window_and_updates_history() {
+        let snapshot = |panel_active: bool| {
+            let mut panel = window(1, panel_active);
+            panel.pid = 42;
+            panel.app_focused = Some(true);
+            panel.main = Some(false);
+            let mut document = window(2, false);
+            document.pid = panel.pid;
+            document.app_focused = Some(false);
+            document.main = Some(true);
+            let mut other = window(3, !panel_active);
+            other.pid = 43;
+            other.app_focused = Some(true);
+            other.main = Some(true);
+            Snapshot {
+                windows: vec![panel, document, other],
+                ..Snapshot::default()
+            }
+        };
+        let mut manager = Manager::default();
+        manager.update(snapshot(true));
+        for (id, global, local, main) in [
+            (1, true, true, false),
+            (2, false, false, true),
+            (3, false, true, true),
+        ] {
+            let view = manager.window(WindowId(id)).unwrap();
+            assert_eq!(view.is_focused(FocusKind::Global), Some(global));
+            assert_eq!(view.is_focused(FocusKind::Application), Some(local));
+            assert_eq!(view.is_focused(FocusKind::Main), Some(main));
+            assert_eq!(view.state.last_focused.is_some(), global);
+        }
+        assert_eq!(manager.focused().unwrap().observed.id, WindowId(1));
+        assert_eq!(manager.focus_history(), [WindowId(1)]);
+
+        manager.update(snapshot(false));
+        assert_eq!(manager.focused().unwrap().observed.id, WindowId(3));
+        assert_eq!(manager.focus_history(), [WindowId(3), WindowId(1)]);
+    }
+
+    /// Run from frontmost Terminal in an interactive session with Accessibility access.
+    /// Open two `TextEdit` documents titled `iwm-focus-A` and `iwm-focus-B`. Minimize B.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "changes keyboard focus and restores a minimized TextEdit window"]
+    fn focus_window_live() -> Result<(), WindowError> {
+        let mut manager = Manager::default();
+        manager.refresh()?;
+        assert!(
+            manager.applications.values().any(|app| {
+                app.active && app.bundle_id.as_deref() == Some("com.apple.Terminal")
+            })
+        );
+        let document = |marker: &str| {
+            let mut matches = manager.windows.values().filter(|window| {
+                manager.applications[&window.pid].bundle_id.as_deref() == Some("com.apple.TextEdit")
+                    && window.title.as_deref().is_some_and(|t| t.contains(marker))
+            });
+            let id = matches
+                .next()
+                .unwrap_or_else(|| panic!("missing {marker}"))
+                .id;
+            assert!(
+                matches.next().is_none(),
+                "multiple documents match {marker}"
+            );
+            id
+        };
+        let a = document("iwm-focus-A");
+        let b = document("iwm-focus-B");
+        assert_ne!(a, b);
+        assert_eq!(manager.windows[&b].minimized, Some(true));
+
+        manager.focus_window(a)?;
+        manager.focus_window(b)?;
+        assert_eq!(manager.windows[&b].minimized, Some(false));
+        manager.focus_window(a)?;
+
+        let before = manager.focused;
+        assert!(matches!(
+            manager.focus_window(WindowId(0)),
+            Err(WindowError::UnknownWindow(WindowId(0)))
+        ));
+        assert_eq!(manager.focused, before);
+        manager.refresh()?;
+        assert_eq!(
+            manager.windows[&a].is_focused(FocusKind::Application),
+            Some(true)
+        );
+        Ok(())
     }
 
     #[test]

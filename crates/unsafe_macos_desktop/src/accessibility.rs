@@ -12,7 +12,7 @@ use objc2_core_foundation::{
 };
 use objc2_foundation::{NSString, ns_string};
 
-use crate::{Rect, Window, WindowCapabilities as Caps, WindowId};
+use crate::{Rect, Window, WindowAction, WindowCapabilities as Caps, WindowId};
 
 /// Ask macOS to prompt for Accessibility access if needed. The result is the
 /// current permission, not the user's eventual response to the prompt.
@@ -147,11 +147,15 @@ fn frame(position: &Value, size: &Value) -> Option<Rect> {
     })
 }
 
-fn settable(element: &AXUIElement, key: &NSString) -> bool {
+fn settable(element: &AXUIElement, key: &NSString) -> Result<bool, AXError> {
     let mut result = 0;
     // SAFETY: result is writable for the duration of the call.
     let status = unsafe { element.is_attribute_settable(key.as_ref(), NonNull::from(&mut result)) };
-    status == AXError::Success && result != 0
+    if status == AXError::AttributeUnsupported {
+        return Ok(false);
+    }
+    check(status)?;
+    Ok(result != 0)
 }
 
 fn supports(element: &AXUIElement, action: &NSString) -> bool {
@@ -178,6 +182,7 @@ pub(crate) fn window(
     id: WindowId,
     pid: i32,
     focused: Option<bool>,
+    app_focused: Option<bool>,
 ) -> Result<Window, AXError> {
     let [
         title,
@@ -228,11 +233,12 @@ pub(crate) fn window(
         ],
     )?;
     let mut capabilities = Caps::empty();
-    capabilities.set(Caps::MOVE, settable(element, ns_string!("AXPosition")));
-    capabilities.set(Caps::RESIZE, settable(element, ns_string!("AXSize")));
+    let writable = |key| settable(element, key).unwrap_or(false);
+    capabilities.set(Caps::MOVE, writable(ns_string!("AXPosition")));
+    capabilities.set(Caps::RESIZE, writable(ns_string!("AXSize")));
     capabilities.set(
         Caps::MINIMIZE,
-        settable(element, ns_string!("AXMinimized")) || pressable(&minimize),
+        writable(ns_string!("AXMinimized")) || pressable(&minimize),
     );
     capabilities.set(Caps::CLOSE, pressable(&close));
     capabilities.set(Caps::ZOOM, pressable(&zoom));
@@ -254,6 +260,7 @@ pub(crate) fn window(
         frame: frame(&position, &size),
         main: main.boolean(),
         focused,
+        app_focused,
         minimized: minimized.boolean(),
         modal: modal.boolean(),
         enabled: enabled.boolean(),
@@ -263,8 +270,45 @@ pub(crate) fn window(
     })
 }
 
-pub(crate) fn perform(element: &AXUIElement, action: crate::WindowAction) -> Result<(), AXError> {
-    use crate::WindowAction::{Close, Minimize, Move, Raise, Resize, ToggleFullscreen, Zoom};
+pub(crate) fn restore_if_minimized(element: &AXUIElement) -> Result<(), AXError> {
+    let [minimized] = read(element, [ns_string!("AXMinimized")])?;
+    if minimized.boolean() == Some(true) {
+        perform(element, WindowAction::Minimize(false))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn focus(element: &AXUIElement) -> Result<(), AXError> {
+    let focused = ns_string!("AXFocused");
+    let main = ns_string!("AXMain");
+    let key = if settable(element, focused)? {
+        Some(focused)
+    } else if settable(element, main)? {
+        let [subrole] = read(element, [ns_string!("AXSubrole")])?;
+        (subrole.get::<CFString>() == Some(ns_string!("AXStandardWindow").as_ref())).then_some(main)
+    } else {
+        None
+    };
+    if let Some(key) = key {
+        // SAFETY: Both attributes take a CFBoolean. The key and value outlive the call.
+        check(unsafe { element.set_attribute_value(key.as_ref(), CFBoolean::new(true).as_ref()) })?;
+    }
+    perform(element, WindowAction::Raise)
+}
+
+pub(crate) fn has_global_focus(element: &AXUIElement) -> Result<bool, AXError> {
+    // SAFETY: The system-wide AX element requires no arguments.
+    let system = unsafe { AXUIElement::new_system_wide() };
+    let [app] = read(&system, [ns_string!("AXFocusedApplication")])?;
+    let Some(app) = app.get::<AXUIElement>() else {
+        return Ok(false);
+    };
+    let [window] = read(app, [ns_string!("AXFocusedWindow")])?;
+    Ok(window.get::<AXUIElement>() == Some(element))
+}
+
+pub(crate) fn perform(element: &AXUIElement, action: WindowAction) -> Result<(), AXError> {
+    use WindowAction::{Close, Minimize, Move, Raise, Resize, ToggleFullscreen, Zoom};
 
     // SAFETY: AXValue copies the typed input synchronously. All strings, elements
     // and CF values stay alive until the corresponding AX call returns.
@@ -288,7 +332,9 @@ pub(crate) fn perform(element: &AXUIElement, action: crate::WindowAction) -> Res
             }
             Move { .. } | Resize { .. } => return Err(AXError::IllegalArgument),
             Raise => return check(element.perform_action(ns_string!("AXRaise").as_ref())),
-            Minimize(minimized) if !minimized || settable(element, ns_string!("AXMinimized")) => {
+            Minimize(minimized)
+                if !minimized || settable(element, ns_string!("AXMinimized")).unwrap_or(false) =>
+            {
                 return check(element.set_attribute_value(
                     ns_string!("AXMinimized").as_ref(),
                     CFBoolean::new(minimized).as_ref(),

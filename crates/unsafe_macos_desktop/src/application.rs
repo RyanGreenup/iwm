@@ -1,7 +1,11 @@
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use objc2::rc::{Retained, autoreleasepool};
-use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
+use objc2_app_kit::{
+    NSApplicationActivationOptions, NSApplicationActivationPolicy, NSRunningApplication,
+    NSWorkspace,
+};
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement};
 use objc2_core_foundation::CFRetained;
 use rayon::prelude::{IntoParallelIterator, ParallelIterator};
@@ -19,6 +23,10 @@ pub enum WindowError {
     NoDesktop,
     #[error("window {0:?} is no longer tracked")]
     UnknownWindow(WindowId),
+    #[error("macOS rejected activation for window {0:?}")]
+    ActivationRejected(WindowId),
+    #[error("macOS did not confirm keyboard focus for window {0:?}")]
+    FocusNotConfirmed(WindowId),
     #[error("could not read the focused window's frame")]
     NoFocusedFrame,
     #[error("macOS Accessibility returned error {0}")]
@@ -55,16 +63,22 @@ impl std::fmt::Debug for Desktop {
     }
 }
 
+fn require_accessibility() -> Result<(), WindowError> {
+    // SAFETY: This query takes no arguments and never requests permission.
+    if unsafe { AXIsProcessTrusted() } {
+        Ok(())
+    } else {
+        Err(WindowError::AccessibilityDenied)
+    }
+}
+
 impl Desktop {
     /// Read other applications' windows. Run outside the event tap callback.
     ///
     /// # Errors
     /// Returns an error if this process lacks Accessibility permission.
     pub fn snapshot(&mut self) -> Result<Snapshot, WindowError> {
-        // SAFETY: This query takes no arguments and never requests permission.
-        if !unsafe { AXIsProcessTrusted() } {
-            return Err(WindowError::AccessibilityDenied);
-        }
+        require_accessibility()?;
         autoreleasepool(|_| self.scan(false))
     }
 
@@ -134,12 +148,13 @@ impl Desktop {
                         || WindowId(NEXT_ID.fetch_add(1, Ordering::Relaxed)),
                         |old| old.id,
                     );
+                let app_focused = focus.as_ref().map(|key| key == &element);
                 let focused = if info.active {
-                    focus.as_ref().map(|key| key == &element)
+                    app_focused
                 } else {
                     Some(false)
                 };
-                match accessibility::window(&element, id, pid, focused) {
+                match accessibility::window(&element, id, pid, focused, app_focused) {
                     Ok(window) => result.windows.push(window),
                     Err(AXError::InvalidUIElement) => continue,
                     Err(AXError::APIDisabled) => return Err(WindowError::AccessibilityDenied),
@@ -159,11 +174,10 @@ impl Desktop {
         Ok(result)
     }
 
-    fn element(&self, id: WindowId) -> Result<&AXUIElement, WindowError> {
+    fn tracked_window(&self, id: WindowId) -> Result<&Tracked, WindowError> {
         self.tracked
             .iter()
             .find(|w| w.id == id)
-            .map(|w| &*w.element)
             .ok_or(WindowError::UnknownWindow(id))
     }
 
@@ -172,7 +186,7 @@ impl Desktop {
     /// # Errors
     /// Returns an error if the window disappeared or the app did not respond.
     pub fn interface(&self, id: WindowId) -> Result<WindowInterface, WindowError> {
-        Ok(accessibility::interface(self.element(id)?)?)
+        Ok(accessibility::interface(&self.tracked_window(id)?.element)?)
     }
 
     /// Request an operation on the retained AX element, never a guessed Quartz match.
@@ -180,7 +194,50 @@ impl Desktop {
     /// # Errors
     /// Returns an error for stale IDs, invalid geometry or rejected operations.
     pub fn perform(&self, id: WindowId, action: WindowAction) -> Result<(), WindowError> {
-        Ok(accessibility::perform(self.element(id)?, action)?)
+        Ok(accessibility::perform(
+            &self.tracked_window(id)?.element,
+            action,
+        )?)
+    }
+
+    /// Restore the tracked window if minimized, activate its owner and request keyboard focus.
+    /// Use an ID from this desktop's snapshot. Run outside the event tap callback.
+    ///
+    /// Accessibility must report this exact window as the active app's focused window.
+    /// Polling starts immediately and repeats every 10 ms for up to 250 ms.
+    /// Individual Accessibility calls can take longer.
+    ///
+    /// # Errors
+    /// Returns an error for stale IDs, denied access, failed requests or unconfirmed focus.
+    /// Failure does not undo changes to the window or its owner.
+    pub fn focus_window(&self, id: WindowId) -> Result<(), WindowError> {
+        autoreleasepool(|_| {
+            let Tracked { app, element, .. } = self.tracked_window(id)?;
+            if app.isTerminated() {
+                return Err(WindowError::UnknownWindow(id));
+            }
+            require_accessibility()?;
+            accessibility::restore_if_minimized(element)?;
+            if app.isHidden() && !app.unhide() {
+                return Err(WindowError::ActivationRejected(id));
+            }
+            if !app.isActive() && !app.activateWithOptions(NSApplicationActivationOptions::empty())
+            {
+                return Err(WindowError::ActivationRejected(id));
+            }
+            accessibility::focus(element)?;
+
+            // AppKit can cache isActive until the next run loop turn.
+            let deadline = Instant::now() + Duration::from_millis(250);
+            while !accessibility::has_global_focus(element)? {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                if Instant::now() >= deadline {
+                    return Err(WindowError::FocusNotConfirmed(id));
+                }
+            }
+            Ok(())
+        })
     }
 }
 

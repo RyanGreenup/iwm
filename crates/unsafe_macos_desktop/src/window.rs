@@ -7,6 +7,19 @@ use std::path::PathBuf;
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, serde::Serialize)]
 pub struct WindowId(pub u64);
 
+/// Independent kinds of focus. A window can have more than one at once.
+/// Neither stacking order nor pointer location establishes focus.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FocusKind {
+    /// The active app's `AXFocusedWindow`, which receives keyboard input.
+    Global,
+    /// The owner's `AXFocusedWindow`. An app can keep this selection in the background.
+    Application,
+    /// The owner's principal window (`AXMain`). A document can remain main
+    /// while a panel has keyboard focus.
+    Main,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum WindowAction {
     Move { x: f64, y: f64 },
@@ -128,8 +141,12 @@ pub struct Window {
     pub filename: Option<String>,
     pub edited: Option<bool>,
     pub frame: Option<Rect>,
+    /// Whether the owner marked this as its principal window (`AXMain`).
     pub main: Option<bool>,
+    /// Whether this was the active app's `AXFocusedWindow`.
     pub focused: Option<bool>,
+    /// Whether this was the owner's `AXFocusedWindow`, even in the background.
+    pub app_focused: Option<bool>,
     pub minimized: Option<bool>,
     pub modal: Option<bool>,
     pub enabled: Option<bool>,
@@ -137,6 +154,18 @@ pub struct Window {
     pub capabilities: WindowCapabilities,
     /// Absent if Quartz cannot distinguish this window from another one.
     pub quartz: Option<QuartzWindow>,
+}
+
+impl Window {
+    /// Return the focus state at snapshot time, not a live reading.
+    /// `None` means unknown. `Some(false)` means the window lacked this kind of focus.
+    pub fn is_focused(&self, kind: FocusKind) -> Option<bool> {
+        match kind {
+            FocusKind::Global => self.focused,
+            FocusKind::Application => self.app_focused,
+            FocusKind::Main => self.main,
+        }
+    }
 }
 
 #[derive(Debug, Default, serde::Serialize)]
@@ -225,7 +254,9 @@ mod tests {
             })
         );
         assert_eq!(window.title, None);
-        assert_eq!(window.focused, None);
+        for kind in [FocusKind::Global, FocusKind::Application, FocusKind::Main] {
+            assert_eq!(window.is_focused(kind), None);
+        }
         assert_eq!(window.minimized, None);
         assert!(window.capabilities.is_empty());
     }
