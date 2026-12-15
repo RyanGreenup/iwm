@@ -21,7 +21,12 @@ block2.workspace = true
 objc2.workspace = true
 objc2-foundation.workspace = true
 objc2-core-foundation.workspace = true
-objc2-app-kit.workspace = true
+objc2-app-kit = { workspace = true, features = [
+    "std", "bitflags", "libc", "objc2-core-foundation",
+    "NSAccessibility", "NSApplication", "NSBox", "NSColor", "NSGraphics",
+    "NSImage", "NSPanel", "NSResponder", "NSRunningApplication", "NSScreen",
+    "NSView", "NSWindow", "NSWorkspace",
+] }
 objc2-core-graphics.workspace = true
 objc2-application-services.workspace = true
 thiserror.workspace = true

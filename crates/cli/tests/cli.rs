@@ -43,6 +43,26 @@ fn add_rejects_a_non_number() {
 }
 
 #[test]
+fn move_rejects_nonfinite_or_missing_coordinates_before_desktop_access() {
+    for args in [["move", "NaN", "10"], ["move", "0", "inf"]] {
+        let output = cli(&args);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(stderr(&output).contains("expected a finite coordinate"));
+    }
+    let output = cli(&["move", "0"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("<Y>"));
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn move_accepts_negative_coordinates_before_the_platform_check() {
+    let output = cli(&["move", "-12.5", "-30"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("iwm move requires macOS"));
+}
+
+#[test]
 fn no_arguments_prints_help_and_fails() {
     let output = cli(&[]);
     assert_eq!(output.status.code(), Some(2));

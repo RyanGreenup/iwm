@@ -35,6 +35,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         #[cfg(not(target_os = "macos"))]
         Command::Snapshot => return Err("iwm snapshot requires macOS".into()),
+        #[cfg(target_os = "macos")]
+        Command::Move { x, y } => {
+            let mut manager = iwm::Manager::default();
+            manager.log_snapshot_timing = cli.verbose > 0;
+            manager
+                .move_focused_to(x, y)
+                .map_err(|error| error.to_string())?;
+        }
+        #[cfg(not(target_os = "macos"))]
+        Command::Move { x, y } => {
+            let _ = (x, y);
+            return Err("iwm move requires macOS".into());
+        }
         Command::ConfigDefault => print_json(&iwm::config::Config::default())?,
         Command::ConfigSchema => print_json(&iwm::config::schema())?,
         Command::Add { a, b } => {

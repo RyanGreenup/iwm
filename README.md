@@ -22,6 +22,21 @@ Install the binary with `cargo install --path crates/cli`. Shell completions:
 iwm completions bash > ~/.local/share/bash-completion/completions/iwm
 ```
 
+### Move the focused window on macOS
+
+`iwm move 200 200` moves the window's top-left corner to `(200, 200)` without
+resizing it. Coordinates are in points from the primary display's top-left
+corner. Positive x goes right and positive y goes down. The command accepts
+negative and fractional coordinates. It moves the window that has focus at
+snapshot time, usually Terminal.
+
+For keyboard shortcuts, run `iwm run`. Press Control+Option+H, J, K or L
+to move left, down, up or right. Each press moves the window by a quarter of
+its width or height, with a minimum of 40 points.
+
+To enter move mode, press Control+Option+M. Then use H, J, K or L without
+modifiers. Press Escape to return to normal mode.
+
 ## Layout
 
 | Path | Holds |

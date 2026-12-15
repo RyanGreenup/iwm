@@ -13,6 +13,7 @@ pub enum Mode {
     #[default]
     Normal,
     Resize,
+    Move,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, schemars::JsonSchema, serde::Serialize)]
@@ -21,6 +22,10 @@ pub enum Command {
     ResizeRight,
     ResizeLeftLarge,
     ResizeRightLarge,
+    MoveLeft,
+    MoveDown,
+    MoveUp,
+    MoveRight,
 }
 
 #[cfg(target_os = "macos")]

@@ -49,6 +49,18 @@ pub(crate) enum Command {
     /// Without Accessibility access, macOS can prompt for approval. The command
     /// prints read-only Quartz metadata until access is granted.
     Snapshot,
+    /// Move the focused window's top-left corner to absolute screen coordinates in points
+    ///
+    /// The origin is the primary display's top-left corner.
+    /// The command moves the window that has focus at snapshot time, usually Terminal.
+    Move {
+        /// Horizontal position in points, positive to the right
+        #[arg(allow_negative_numbers = true, value_parser = parse_coordinate)]
+        x: f64,
+        /// Vertical position in points, positive down
+        #[arg(allow_negative_numbers = true, value_parser = parse_coordinate)]
+        y: f64,
+    },
     /// Print the default iwm configuration as JSON
     ConfigDefault,
     /// Print the JSON Schema for the iwm configuration
@@ -77,11 +89,28 @@ pub(crate) enum Command {
     },
 }
 
+fn parse_coordinate(input: &str) -> Result<f64, String> {
+    input
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
+        .ok_or_else(|| "expected a finite coordinate".into())
+}
+
 #[cfg(test)]
 mod tests {
-    use clap::CommandFactory;
+    use clap::{CommandFactory, Parser};
 
-    use super::Cli;
+    use super::{Cli, Command};
+
+    #[test]
+    fn move_accepts_signed_fractional_coordinates() {
+        let cli = Cli::try_parse_from(["iwm", "move", "-12.5", "-30.25"]).unwrap();
+        let Command::Move { x, y } = cli.command else {
+            panic!("expected move");
+        };
+        assert_eq!((x, y), (-12.5, -30.25));
+    }
 
     #[test]
     fn verify_cli() {

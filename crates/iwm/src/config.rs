@@ -66,18 +66,36 @@ impl Default for Config<'_> {
 
 /// In resize mode, hold H or L for 20-point steps. Add Shift for one animated step
 /// of 25% of the current width (at least 40 points).
+/// Control+Option+M enters move mode. H, J, K and L move left, down, up and right.
+/// In normal mode, hold Control+Option with the same keys for a single move.
 pub const BINDINGS: &[Binding<Mode, Command>] = {
     use Action::{Press, Send, SetMode};
-    use Command::{ResizeLeft, ResizeLeftLarge, ResizeRight, ResizeRightLarge};
-    use KeyCode::{AnsiH as H, AnsiL as L, AnsiR as R, CapsLock, Escape};
-    use Mode::{Normal, Resize};
+    use Command::{
+        MoveDown, MoveLeft, MoveRight, MoveUp, ResizeLeft, ResizeLeftLarge, ResizeRight,
+        ResizeRightLarge,
+    };
+    use KeyCode::{
+        AnsiH as H, AnsiJ as J, AnsiK as K, AnsiL as L, AnsiM as M, AnsiR as R, CapsLock, Escape,
+    };
+    use Mode::{Move, Normal, Resize};
 
     let wm = Modifiers::COMMAND;
+    let control_option = Modifiers::CONTROL.union(Modifiers::OPTION);
     let none = Modifiers::NONE;
 
     &[
         Binding::new(Normal, wm, R, SetMode(Resize)),
         Binding::new(Normal, none, CapsLock, Press(Escape)),
+        Binding::new(Normal, control_option, M, SetMode(Move)),
+        Binding::new(Normal, control_option, H, Send(MoveLeft)),
+        Binding::new(Normal, control_option, J, Send(MoveDown)),
+        Binding::new(Normal, control_option, K, Send(MoveUp)),
+        Binding::new(Normal, control_option, L, Send(MoveRight)),
+        Binding::new(Move, none, H, Send(MoveLeft)),
+        Binding::new(Move, none, J, Send(MoveDown)),
+        Binding::new(Move, none, K, Send(MoveUp)),
+        Binding::new(Move, none, L, Send(MoveRight)),
+        Binding::new(Move, none, Escape, SetMode(Normal)),
         Binding::new(Resize, none, H, Send(ResizeLeft)).repeatable(),
         Binding::new(Resize, none, L, Send(ResizeRight)).repeatable(),
         Binding::new(Resize, Modifiers::SHIFT, H, Send(ResizeLeftLarge)),

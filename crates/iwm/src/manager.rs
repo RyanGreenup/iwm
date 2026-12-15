@@ -32,42 +32,74 @@ pub struct Workspace {
 
 #[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug)]
-struct Resize {
+enum Change {
+    Resize { from: f64, to: f64, height: f64 },
+    Move { from: (f64, f64), to: (f64, f64) },
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug)]
+struct Transition {
     id: WindowId,
-    from: f64,
-    to: f64,
-    height: f64,
+    change: Change,
     animation: Option<Animation>,
 }
 
 #[cfg(any(target_os = "macos", test))]
-impl Resize {
+impl Transition {
     const FINE_STEP: f64 = 20.0;
 
-    fn large_step(width: f64) -> f64 {
-        (width * 0.25).max(2.0 * Self::FINE_STEP)
+    fn large_step(dimension: f64) -> f64 {
+        (dimension * 0.25).max(2.0 * Self::FINE_STEP)
+    }
+
+    fn move_to(
+        window: &macos_desktop::Window,
+        x: f64,
+        y: f64,
+        animation: Animation,
+    ) -> Option<Self> {
+        let frame = window.frame?;
+        Some(Self {
+            id: window.id,
+            change: Change::Move {
+                from: (frame.x, frame.y),
+                to: (x, y),
+            },
+            animation: Some(animation),
+        })
     }
 
     fn frame(self, progress: f64) -> (WindowId, WindowAction) {
-        let width = if progress >= 1.0 {
-            self.to
-        } else {
-            self.from + (self.to - self.from) * progress
+        let interpolate = |from: f64, to: f64| {
+            if progress >= 1.0 {
+                to
+            } else {
+                from + (to - from) * progress
+            }
         };
-        (
-            self.id,
-            WindowAction::Resize {
-                width,
-                height: self.height,
+        let action = match self.change {
+            Change::Resize { from, to, height } => WindowAction::Resize {
+                width: interpolate(from, to),
+                height,
             },
-        )
+            Change::Move { from, to } => WindowAction::Move {
+                x: interpolate(from.0, to.0),
+                y: interpolate(from.1, to.1),
+            },
+        };
+        (self.id, action)
     }
 
     fn apply<E>(
         self,
         mut perform: impl FnMut(WindowId, WindowAction) -> Result<(), E>,
     ) -> Result<(), E> {
-        if (self.to - self.from).abs() < f64::EPSILON {
+        let unchanged = match self.change {
+            Change::Resize { from, to, .. } => (to - from).abs() < f64::EPSILON,
+            Change::Move { from, to } => from == to,
+        };
+        if unchanged {
             return Ok(());
         }
         let mut render = |progress| {
@@ -92,6 +124,7 @@ pub struct Manager {
     pub active_workspace: Workspace,
     /// Only large steps use this animation. Fine adjustments always apply immediately.
     pub resize_animation: Animation,
+    pub move_animation: Animation,
     pub applications: HashMap<i32, Application>,
     /// Only windows that the most recent snapshot could read.
     pub windows: HashMap<WindowId, macos_desktop::Window>,
@@ -113,16 +146,18 @@ impl Default for Manager {
 
 impl Manager {
     pub fn new(workspace: WorkspaceId) -> Self {
+        let animation = Animation {
+            duration: Duration::from_millis(300),
+            easing: Easing::EaseInOut,
+        };
         Self {
             active_workspace: Workspace {
                 id: workspace,
                 layout: Layout::Fibonacci,
                 master_ratio: 0.5,
             },
-            resize_animation: Animation {
-                duration: Duration::from_millis(300),
-                easing: Easing::EaseInOut,
-            },
+            resize_animation: animation,
+            move_animation: animation,
             applications: HashMap::new(),
             windows: HashMap::new(),
             window_state: HashMap::new(),
@@ -189,34 +224,64 @@ impl Manager {
     #[cfg(target_os = "macos")]
     pub fn execute(&mut self, command: Command) -> Result<(), WindowError> {
         self.refresh()?;
-        let resize = self
+        let transition = self
             .action_for(command)
             .ok_or(WindowError::NoFocusedFrame)?;
-        resize.apply(|id, action| self.desktop.perform(id, action))
+        transition.apply(|id, action| self.desktop.perform(id, action))
+    }
+
+    /// Move the focused window's top-left corner to absolute screen coordinates in points.
+    /// The origin is the primary display's top-left corner. Positive y points down.
+    ///
+    /// # Errors
+    /// Returns an error if the snapshot fails, focus has no frame, or macOS rejects the move.
+    #[cfg(target_os = "macos")]
+    pub fn move_focused_to(&mut self, x: f64, y: f64) -> Result<(), WindowError> {
+        self.refresh()?;
+        let transition = self
+            .focused()
+            .and_then(|window| Transition::move_to(window.observed, x, y, self.move_animation))
+            .ok_or(WindowError::NoFocusedFrame)?;
+        transition.apply(|id, action| self.desktop.perform(id, action))
     }
 
     #[cfg(any(target_os = "macos", test))]
-    fn action_for(&self, command: Command) -> Option<Resize> {
-        use Command::{ResizeLeft, ResizeLeftLarge, ResizeRight, ResizeRightLarge};
+    fn action_for(&self, command: Command) -> Option<Transition> {
+        use Command::{
+            MoveDown, MoveLeft, MoveRight, MoveUp, ResizeLeft, ResizeLeftLarge, ResizeRight,
+            ResizeRightLarge,
+        };
 
         let window = self.focused()?.observed;
         let frame = window.frame?;
-        let (points, animation) = match command {
-            ResizeLeft => (-Resize::FINE_STEP, None),
-            ResizeRight => (Resize::FINE_STEP, None),
-            ResizeLeftLarge => (
-                -Resize::large_step(frame.width),
+        let move_to = |x, y| Transition::move_to(window, x, y, self.move_animation);
+        let resize = |points: f64, animation| {
+            Some(Transition {
+                id: window.id,
+                change: Change::Resize {
+                    from: frame.width,
+                    to: (frame.width + points).max(1.0),
+                    height: frame.height,
+                },
+                animation,
+            })
+        };
+        match command {
+            ResizeLeft => resize(-Transition::FINE_STEP, None),
+            ResizeRight => resize(Transition::FINE_STEP, None),
+            ResizeLeftLarge => resize(
+                -Transition::large_step(frame.width),
                 Some(self.resize_animation),
             ),
-            ResizeRightLarge => (Resize::large_step(frame.width), Some(self.resize_animation)),
-        };
-        Some(Resize {
-            id: window.id,
-            from: frame.width,
-            to: (frame.width + points).max(1.0),
-            height: frame.height,
-            animation,
-        })
+            ResizeRightLarge => resize(
+                Transition::large_step(frame.width),
+                Some(self.resize_animation),
+            ),
+            MoveLeft => move_to(frame.x - Transition::large_step(frame.width), frame.y),
+            MoveDown => move_to(frame.x, frame.y + Transition::large_step(frame.height)),
+            MoveUp => move_to(frame.x, frame.y - Transition::large_step(frame.height)),
+            MoveRight => move_to(frame.x + Transition::large_step(frame.width), frame.y),
+        }
     }
 
     /// Replace the entire snapshot. An unreadable window keeps its preferences, not its old frame.
@@ -469,6 +534,114 @@ mod tests {
                 assert_eq!(details, "status=error");
             }
         }
+    }
+
+    fn positioned_window() -> macos_desktop::Window {
+        let mut focused = window(2, true);
+        focused.frame = Some(macos_desktop::Rect {
+            x: 100.0,
+            y: 200.0,
+            width: 800.0,
+            height: 400.0,
+        });
+        focused
+    }
+
+    #[test]
+    fn moves_use_a_quarter_of_the_focused_dimension() {
+        let mut manager = Manager::default();
+        manager.update(Snapshot {
+            windows: vec![window(1, false), positioned_window()],
+            ..Snapshot::default()
+        });
+        for (command, (mid_x, mid_y), (x, y)) in [
+            (Command::MoveLeft, (0.0, 200.0), (-100.0, 200.0)),
+            (Command::MoveDown, (100.0, 250.0), (100.0, 300.0)),
+            (Command::MoveUp, (100.0, 150.0), (100.0, 100.0)),
+            (Command::MoveRight, (200.0, 200.0), (300.0, 200.0)),
+        ] {
+            let movement = manager.action_for(command).unwrap();
+            assert_eq!(
+                movement.frame(0.5),
+                (WindowId(2), WindowAction::Move { x: mid_x, y: mid_y })
+            );
+            assert_eq!(
+                movement.frame(1.0),
+                (WindowId(2), WindowAction::Move { x, y })
+            );
+        }
+    }
+
+    #[test]
+    fn moves_follow_focus_and_require_a_current_frame() {
+        let mut manager = Manager::default();
+        manager.update(Snapshot {
+            windows: vec![positioned_window()],
+            ..Snapshot::default()
+        });
+        let mut next = window(1, true);
+        next.frame = Some(macos_desktop::Rect {
+            x: -10.0,
+            y: 15.0,
+            width: 300.0,
+            height: 100.0,
+        });
+        manager.update(Snapshot {
+            windows: vec![next, window(2, false)],
+            ..Snapshot::default()
+        });
+        assert_eq!(
+            manager.action_for(Command::MoveUp).unwrap().frame(1.0),
+            (WindowId(1), WindowAction::Move { x: -10.0, y: -25.0 })
+        );
+        manager.update(Snapshot {
+            windows: vec![window(1, true)],
+            ..Snapshot::default()
+        });
+        assert!(manager.action_for(Command::MoveUp).is_none());
+        manager.update(Snapshot::default());
+        assert!(manager.action_for(Command::MoveUp).is_none());
+    }
+
+    #[test]
+    fn absolute_move_interpolates_both_axes_and_stops_on_rejection() {
+        let animation = Manager::default().move_animation;
+        let movement = Transition::move_to(&positioned_window(), -50.0, 40.0, animation).unwrap();
+        assert_eq!(
+            movement.frame(0.5),
+            (WindowId(2), WindowAction::Move { x: 25.0, y: 120.0 })
+        );
+        let mut writes = 0;
+        let result = movement.apply(|_, _| {
+            writes += 1;
+            Err("window closed")
+        });
+        assert_eq!(result, Err("window closed"));
+        assert_eq!(writes, 1);
+        assert!(Transition::move_to(&window(2, true), -50.0, 40.0, animation).is_none());
+    }
+
+    #[test]
+    fn instant_move_writes_only_a_changed_destination() {
+        let animation = Animation {
+            duration: Duration::ZERO,
+            easing: Easing::EaseInOut,
+        };
+        let focused = positioned_window();
+        let mut writes = Vec::new();
+        for (x, y) in [(100.0, 200.0), (-50.0, 40.0)] {
+            Transition::move_to(&focused, x, y, animation)
+                .unwrap()
+                .apply(|id, action| {
+                    writes.push((id, action));
+                    Ok::<_, std::convert::Infallible>(())
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            writes,
+            [(WindowId(2), WindowAction::Move { x: -50.0, y: 40.0 })]
+        );
     }
 
     #[test]
