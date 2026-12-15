@@ -138,8 +138,16 @@ build sdk=(home_directory() / ".local/share/MacOSX.sdk"):
   cargo build --target x86_64-apple-darwin
   cargo build --target aarch64-apple-darwin
 
-# Copy the working tree to ~/Downloads/macos_window_management on the Mac
+# Copy the working tree and both debug binaries to ~/Downloads/macos_window_management
 copy-to-mac host="ryan@localhost" port="22220": build
+  #!/usr/bin/env bash
+  set -euo pipefail
+  stage=$(mktemp -d target/copy-to-mac.XXXXXXXX)
+  trap 'rm -rf "$stage"' EXIT
+  mkdir "$stage/bin"
+  for arch in x86_64 aarch64; do
+    ln "target/$arch-apple-darwin/debug/iwm" "$stage/bin/iwm-$arch"
+  done
   rsync -a --exclude-from=.gitignore --exclude='.git' --exclude='.env*' \
     --exclude='.aws' --exclude='.codex' -e 'ssh -p {{ port }}' \
-    ./ '{{ host }}:Downloads/macos_window_management/'
+    ./ "$stage/bin" '{{ host }}:Downloads/macos_window_management/'
