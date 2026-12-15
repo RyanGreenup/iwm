@@ -4,6 +4,7 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement};
 use objc2_core_foundation::CFRetained;
+use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 use thiserror::Error;
 
 use crate::{
@@ -14,6 +15,8 @@ use crate::{
 pub enum WindowError {
     #[error("enable Accessibility access for this app in System Settings")]
     AccessibilityDenied,
+    #[error("no graphical desktop is available; log in to macOS and run iwm from that session")]
+    NoDesktop,
     #[error("window {0:?} is no longer tracked")]
     UnknownWindow(WindowId),
     #[error("could not read the focused window's frame")]
@@ -62,37 +65,50 @@ impl Desktop {
         if !unsafe { AXIsProcessTrusted() } {
             return Err(WindowError::AccessibilityDenied);
         }
-        autoreleasepool(|_| self.scan())
+        autoreleasepool(|_| self.scan(false))
     }
 
-    fn scan(&mut self) -> Result<Snapshot, WindowError> {
+    /// Request Accessibility access once. Until approved, return read-only
+    /// Quartz metadata instead of guessing which windows accept AX actions.
+    ///
+    /// # Errors
+    /// Returns an error if no graphical desktop is available or access is revoked during the scan.
+    pub fn inspection_snapshot() -> Result<Snapshot, WindowError> {
+        autoreleasepool(|_| {
+            let quartz_only = !accessibility::request_accessibility();
+            Self::default().scan(quartz_only)
+        })
+    }
+
+    fn scan(&mut self, quartz_only: bool) -> Result<Snapshot, WindowError> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-        let mut result = Snapshot::default();
+        // NSRunningApplication is thread-safe, but its property reads can block.
+        // Keep AX handles on this thread and preserve NSWorkspace enumeration order.
+        let (apps, applications): (Vec<_>, Vec<_>) = NSWorkspace::sharedWorkspace()
+            .runningApplications()
+            .to_vec()
+            .into_par_iter()
+            .filter_map(|app| autoreleasepool(|_| Application::read(&app).map(|info| (app, info))))
+            .unzip();
+        let mut result = Snapshot {
+            quartz_only,
+            applications,
+            ..Snapshot::default()
+        };
+        if quartz_only {
+            let records = quartz_windows(false).ok_or(WindowError::NoDesktop)?;
+            result.windows = records
+                .into_iter()
+                .filter(|record| record.pid > 0 && record.pid.cast_unsigned() != std::process::id())
+                .map(|record| {
+                    record.into_observation(WindowId(NEXT_ID.fetch_add(1, Ordering::Relaxed)))
+                })
+                .collect();
+            return Ok(result);
+        }
         let mut tracked = Vec::with_capacity(self.tracked.len());
-        for app in NSWorkspace::sharedWorkspace().runningApplications() {
-            let pid = app.processIdentifier();
-            if pid <= 0
-                || pid.cast_unsigned() == std::process::id()
-                || app.isTerminated()
-                || app.activationPolicy() == NSApplicationActivationPolicy::Prohibited
-            {
-                continue;
-            }
-            let active = app.isActive();
-            result.applications.push(Application {
-                pid,
-                active,
-                hidden: app.isHidden(),
-                name: app.localizedName().map(|s| s.to_string()),
-                bundle_id: app.bundleIdentifier().map(|s| s.to_string()),
-                bundle_path: app.bundleURL().and_then(|s| s.to_file_path()),
-                executable_path: app.executableURL().and_then(|s| s.to_file_path()),
-                launched_at_unix_seconds: app.launchDate().map(|d| d.timeIntervalSince1970()),
-                architecture: app.executableArchitecture(),
-                activation_policy: app.activationPolicy().0,
-                finished_launching: app.isFinishedLaunching(),
-                owns_menu_bar: app.ownsMenuBar(),
-            });
+        for (app, info) in apps.into_iter().zip(&result.applications) {
+            let pid = info.pid;
             let (windows, focus) = match accessibility::windows(pid) {
                 Ok(pair) => pair,
                 Err(AXError::APIDisabled) => return Err(WindowError::AccessibilityDenied),
@@ -118,7 +134,7 @@ impl Desktop {
                         || WindowId(NEXT_ID.fetch_add(1, Ordering::Relaxed)),
                         |old| old.id,
                     );
-                let focused = if active {
+                let focused = if info.active {
                     focus.as_ref().map(|key| key == &element)
                 } else {
                     Some(false)
@@ -169,6 +185,31 @@ impl Desktop {
 }
 
 impl Application {
+    fn read(app: &NSRunningApplication) -> Option<Self> {
+        let policy = app.activationPolicy();
+        if policy == NSApplicationActivationPolicy::Prohibited || app.isTerminated() {
+            return None;
+        }
+        let pid = app.processIdentifier();
+        if pid <= 0 || pid.cast_unsigned() == std::process::id() {
+            return None;
+        }
+        Some(Self {
+            pid,
+            active: app.isActive(),
+            hidden: app.isHidden(),
+            name: app.localizedName().map(|s| s.to_string()),
+            bundle_id: app.bundleIdentifier().map(|s| s.to_string()),
+            bundle_path: app.bundleURL().and_then(|s| s.to_file_path()),
+            executable_path: app.executableURL().and_then(|s| s.to_file_path()),
+            launched_at_unix_seconds: app.launchDate().map(|d| d.timeIntervalSince1970()),
+            architecture: app.executableArchitecture(),
+            activation_policy: policy.0,
+            finished_launching: app.isFinishedLaunching(),
+            owns_menu_bar: app.ownsMenuBar(),
+        })
+    }
+
     /// Obtain the owner's icon on demand rather than decoding icons on every scan.
     pub fn icon_tiff(&self) -> Option<Vec<u8>> {
         let app = NSRunningApplication::runningApplicationWithProcessIdentifier(self.pid)?;

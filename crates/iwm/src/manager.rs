@@ -157,7 +157,7 @@ impl Manager {
     /// If Accessibility access is denied, the last snapshot stays intact.
     #[cfg(target_os = "macos")]
     pub fn refresh(&mut self) -> Result<(), WindowError> {
-        let snapshot = capture_snapshot(&mut self.desktop, self.log_snapshot_timing)?;
+        let snapshot = capture_snapshot(self.log_snapshot_timing, || self.desktop.snapshot())?;
         self.update(snapshot);
         Ok(())
     }
@@ -244,20 +244,24 @@ impl Manager {
 }
 
 /// Read the desktop once without installing hotkeys or changing any windows.
+/// Without Accessibility access, ask for approval and return a Quartz-only snapshot.
 ///
 /// # Errors
-/// Returns an error if this process lacks Accessibility permission.
+/// Returns an error if the desktop is unavailable or access changes during the scan.
 #[cfg(target_os = "macos")]
 pub fn snapshot(log_timing: bool) -> Result<Snapshot, WindowError> {
-    capture_snapshot(&mut Desktop::default(), log_timing)
+    capture_snapshot(log_timing, Desktop::inspection_snapshot)
 }
 
 #[cfg(target_os = "macos")]
-fn capture_snapshot(desktop: &mut Desktop, log_timing: bool) -> Result<Snapshot, WindowError> {
+fn capture_snapshot(
+    log_timing: bool,
+    capture: impl FnOnce() -> Result<Snapshot, WindowError>,
+) -> Result<Snapshot, WindowError> {
     if log_timing {
-        timed_snapshot(std::io::stderr(), || desktop.snapshot())
+        timed_snapshot(std::io::stderr(), capture)
     } else {
-        desktop.snapshot()
+        capture()
     }
 }
 
@@ -296,7 +300,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_output_preserves_missing_data_and_escapes_window_titles() {
+    fn snapshot_json_preserves_missing_data_and_multiline_titles() {
         use macos_desktop::WindowCapabilities;
 
         let mut focused = window(1, true);
@@ -308,12 +312,9 @@ mod tests {
             ..Snapshot::default()
         };
 
-        let text = snapshot.to_string();
-        assert!(text.contains(r#""first\nsecond""#));
-        assert!(text.contains("focused"));
-        assert!(text.contains("unavailable: 2"));
-
-        let json = serde_json::to_value(snapshot).unwrap();
+        let output = serde_json::to_string_pretty(&snapshot).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(json["windows"][0]["focused"], true);
         assert_eq!(json["windows"][0]["title"], "first\nsecond");
         assert_eq!(json["windows"][0]["frame"], serde_json::Value::Null);
         assert_eq!(json["windows"][0]["capabilities"], "MOVE | RESIZE");

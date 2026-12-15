@@ -4,14 +4,26 @@
 use std::ptr::{self, NonNull};
 
 use objc2_application_services::{
-    AXCopyMultipleAttributeOptions, AXError, AXUIElement, AXValue, AXValueType,
+    AXCopyMultipleAttributeOptions, AXError, AXIsProcessTrustedWithOptions, AXUIElement, AXValue,
+    AXValueType, kAXTrustedCheckOptionPrompt,
 };
 use objc2_core_foundation::{
-    CFArray, CFBoolean, CFRetained, CFString, CFType, CGPoint, CGSize, ConcreteType,
+    CFArray, CFBoolean, CFDictionary, CFRetained, CFString, CFType, CGPoint, CGSize, ConcreteType,
 };
 use objc2_foundation::{NSString, ns_string};
 
 use crate::{Rect, Window, WindowCapabilities as Caps, WindowId};
+
+/// Ask macOS to prompt for Accessibility access if needed. The result is the
+/// current permission, not the user's eventual response to the prompt.
+pub fn request_accessibility() -> bool {
+    // SAFETY: The public AX option takes a CFString key and a CFBoolean value.
+    unsafe {
+        let options =
+            CFDictionary::from_slices(&[kAXTrustedCheckOptionPrompt], &[CFBoolean::new(true)]);
+        AXIsProcessTrustedWithOptions(Some(options.as_opaque()))
+    }
+}
 
 fn check(status: AXError) -> Result<(), AXError> {
     if status == AXError::Success {

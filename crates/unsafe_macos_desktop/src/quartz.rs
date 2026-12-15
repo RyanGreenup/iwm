@@ -2,7 +2,7 @@ use objc2_core_foundation::{
     CFBoolean, CFDictionary, CFNumber, CFString, CFType, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{
-    CGError, CGEvent, CGGetDisplaysWithRect, CGRectMakeWithDictionaryRepresentation,
+    CGError, CGGetDisplaysWithRect, CGRectMakeWithDictionaryRepresentation,
     CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID, kCGWindowAlpha,
     kCGWindowBackingLocationVideoMemory, kCGWindowBounds, kCGWindowIsOnscreen, kCGWindowLayer,
     kCGWindowMemoryUsage, kCGWindowName, kCGWindowNumber, kCGWindowOwnerPID, kCGWindowSharingState,
@@ -10,13 +10,6 @@ use objc2_core_graphics::{
 };
 
 use crate::{QuartzWindow, Rect};
-
-/// Current cursor in the same global points as the window frames.
-pub fn cursor_position() -> Option<(f64, f64)> {
-    let event = CGEvent::new(None)?;
-    let point = CGEvent::location(Some(&event));
-    Some((point.x, point.y))
-}
 
 impl Rect {
     /// A display intersecting this frame, if any.

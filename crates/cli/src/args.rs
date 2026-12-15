@@ -26,7 +26,7 @@ pub(crate) struct Cli {
     #[arg(long, env = TOKEN_ENV, hide_env_values = true, global = true)]
     pub(crate) token: Option<String>,
 
-    /// Output format
+    /// Output format for the add command
     #[arg(long, value_enum, default_value_t = Format::Text, global = true)]
     pub(crate) format: Format,
 
@@ -44,7 +44,10 @@ pub(crate) enum Format {
 pub(crate) enum Command {
     /// Run the macOS window manager with the default hotkeys
     Run,
-    /// Print macOS applications and windows once. Use --format json for all fields.
+    /// Print a snapshot of macOS applications and windows as JSON
+    ///
+    /// Without Accessibility access, macOS can prompt for approval. The command
+    /// prints read-only Quartz metadata until access is granted.
     Snapshot,
     /// Print the default iwm configuration as JSON
     ConfigDefault,

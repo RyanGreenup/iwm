@@ -99,6 +99,20 @@ pub struct QuartzWindow {
     pub in_video_memory: bool,
 }
 
+#[cfg(any(target_os = "macos", test))]
+impl QuartzWindow {
+    pub(crate) fn into_observation(self, id: WindowId) -> Window {
+        Window {
+            id,
+            pid: self.pid,
+            title: self.title.clone(),
+            frame: Some(self.frame),
+            quartz: Some(self),
+            ..Window::default()
+        }
+    }
+}
+
 #[derive(Debug, Default, PartialEq, serde::Serialize)]
 pub struct Window {
     pub id: WindowId,
@@ -127,56 +141,12 @@ pub struct Window {
 
 #[derive(Debug, Default, serde::Serialize)]
 pub struct Snapshot {
+    /// True when the system has not granted Accessibility access. AX fields are unknown.
+    pub quartz_only: bool,
     pub applications: Vec<Application>,
     pub windows: Vec<Window>,
     /// Previously seen windows that could not be read, not confirmed closures.
     pub unavailable: Vec<WindowId>,
-}
-
-impl fmt::Display for Snapshot {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Applications ({})", self.applications.len())?;
-        for app in &self.applications {
-            let name = app
-                .name
-                .as_deref()
-                .or(app.bundle_id.as_deref())
-                .unwrap_or("<unknown>");
-            write!(f, "\n  pid={} {name:?}", app.pid)?;
-            if app.active {
-                f.write_str(" active")?;
-            }
-            if app.hidden {
-                f.write_str(" hidden")?;
-            }
-        }
-        write!(f, "\nWindows ({})", self.windows.len())?;
-        for window in &self.windows {
-            write!(f, "\n  id={} pid={}", window.id.0, window.pid)?;
-            if let Some(title) = &window.title {
-                write!(f, " {title:?}")?;
-            }
-            if let Some(Rect {
-                x,
-                y,
-                width,
-                height,
-            }) = window.frame
-            {
-                write!(f, " {width}x{height} at ({x}, {y})")?;
-            }
-            if window.focused == Some(true) {
-                f.write_str(" focused")?;
-            }
-            if window.minimized == Some(true) {
-                f.write_str(" minimized")?;
-            }
-        }
-        for id in &self.unavailable {
-            write!(f, "\n  unavailable: {}", id.0)?;
-        }
-        Ok(())
-    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -237,6 +207,27 @@ mod tests {
             sharing_state: None,
             in_video_memory: false,
         }
+    }
+
+    #[test]
+    fn quartz_only_observations_do_not_infer_focus_or_minimization() {
+        let mut raw = record(77);
+        raw.on_screen = false;
+        raw.frame.x = -42.0;
+        let window = raw.into_observation(WindowId(3));
+        assert_eq!(window.id, WindowId(3));
+        assert_eq!(window.quartz.as_ref().unwrap().id, 77);
+        assert_eq!(
+            window.frame,
+            Some(Rect {
+                x: -42.0,
+                ..Rect::default()
+            })
+        );
+        assert_eq!(window.title, None);
+        assert_eq!(window.focused, None);
+        assert_eq!(window.minimized, None);
+        assert!(window.capabilities.is_empty());
     }
 
     #[test]

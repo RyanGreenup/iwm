@@ -19,16 +19,19 @@ fn main() -> Result<(), Box<dyn Error>> {
     let _ = (cli.git_dir, cli.token);
     match cli.command {
         #[cfg(target_os = "macos")]
-        Command::Run => iwm::hotkeys::run_with_snapshot_timing(cli.verbose > 0)?,
+        Command::Run => iwm::hotkeys::run_with_snapshot_timing(cli.verbose > 0)
+            .map_err(|error| error.to_string())?,
         #[cfg(not(target_os = "macos"))]
         Command::Run => return Err("iwm run requires macOS".into()),
         #[cfg(target_os = "macos")]
         Command::Snapshot => {
             let snapshot = iwm::snapshot(cli.verbose > 0).map_err(|error| error.to_string())?;
-            match cli.format {
-                Format::Text => writeln!(io::stdout().lock(), "{snapshot}")?,
-                Format::Json => print_json(&snapshot)?,
+            if snapshot.quartz_only {
+                eprintln!(
+                    "Quartz-only snapshot. For full details, allow access in System Settings > Privacy & Security > Accessibility, then run again."
+                );
             }
+            print_json(&snapshot)?;
         }
         #[cfg(not(target_os = "macos"))]
         Command::Snapshot => return Err("iwm snapshot requires macOS".into()),

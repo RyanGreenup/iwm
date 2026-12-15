@@ -4,6 +4,7 @@
 mod accessibility;
 #[cfg(target_os = "macos")]
 mod application;
+mod cursor;
 mod hotkey;
 #[path = "hotkeys/keycode_map.rs"]
 mod keycode_map;
@@ -16,16 +17,18 @@ mod runloop;
 mod window;
 
 #[cfg(target_os = "macos")]
-pub use accessibility::WindowInterface;
+pub use accessibility::{WindowInterface, request_accessibility};
 #[cfg(target_os = "macos")]
 pub use application::{Desktop, WindowError};
-
+pub use cursor::Cursor;
+#[cfg(target_os = "macos")]
+pub use cursor::CursorError;
 pub use hotkey::{Action, Binding, HotkeyEvent, Modifiers};
 #[cfg(target_os = "macos")]
 pub use hotkey::{HotkeyTap, HotkeyTapError};
 pub use keycode_map::KeyCode;
 #[cfg(target_os = "macos")]
-pub use quartz::{cursor_position, quartz_windows};
+pub use quartz::quartz_windows;
 pub use remap::validate_remaps;
 pub use window::{
     Application, QuartzWindow, Rect, Snapshot, Window, WindowAction, WindowCapabilities, WindowId,

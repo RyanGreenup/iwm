@@ -278,7 +278,6 @@ mod native {
     use std::rc::Rc;
     use std::sync::mpsc::Sender;
 
-    use objc2_application_services::AXIsProcessTrusted;
     use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopCommonModes};
     use objc2_core_graphics::{
         CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID,
@@ -300,7 +299,9 @@ mod native {
         InvalidBinding { index: usize, reason: &'static str },
         #[error("invalid remap for {0:?}: use a unique source and map within the same key type")]
         InvalidRemap(KeyCode),
-        #[error("enable Accessibility access for this app in System Settings")]
+        #[error(
+            "allow Accessibility access in System Settings > Privacy & Security > Accessibility, then run again"
+        )]
         AccessibilityDenied,
         #[error("the current thread has no Core Foundation run loop")]
         NoCurrentRunLoop,
@@ -363,8 +364,7 @@ mod native {
             commands: Sender<HotkeyEvent<C>>,
         ) -> Result<Self, HotkeyTapError> {
             let keymap = KeyMap::new(remaps).map_err(HotkeyTapError::InvalidRemap)?;
-            // SAFETY: This query takes no pointers and reads the current process's trust status.
-            if !unsafe { AXIsProcessTrusted() } {
+            if !crate::request_accessibility() {
                 return Err(HotkeyTapError::AccessibilityDenied);
             }
             let run_loop = CFRunLoop::current().ok_or(HotkeyTapError::NoCurrentRunLoop)?;
