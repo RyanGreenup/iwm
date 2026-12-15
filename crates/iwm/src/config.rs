@@ -6,7 +6,7 @@
 //!
 //! Config::default().validate().unwrap();
 //!
-//! let schema = schemars::schema_for!(Config<'_>);
+//! let schema = iwm::config::schema();
 //! let pair = &schema.as_value()["properties"]["remaps"]["items"];
 //! assert_eq!(pair["minItems"], 2);
 //! assert_eq!(pair["maxItems"], 2);
@@ -25,6 +25,11 @@ pub struct Config<'a> {
     #[schemars(default)]
     #[garde(custom(|remaps, &()| check_remaps(remaps)))]
     pub remaps: &'a [(KeyCode, KeyCode)],
+}
+
+/// Generate the JSON Schema for [`Config`].
+pub fn schema() -> schemars::Schema {
+    schemars::schema_for!(Config<'_>)
 }
 
 pub(crate) fn check_binding(binding: &Binding<Mode, Command>) -> Result<(), &'static str> {
@@ -59,7 +64,8 @@ impl Default for Config<'_> {
     }
 }
 
-/// In resize mode, hold H or L for fine adjustments. Add Shift for a single animated leap.
+/// In resize mode, hold H or L for 20-point steps. Add Shift for one animated step
+/// of 25% of the current width (at least 40 points).
 pub const BINDINGS: &[Binding<Mode, Command>] = {
     use Action::{Press, Send, SetMode};
     use Command::{ResizeLeft, ResizeLeftLarge, ResizeRight, ResizeRightLarge};

@@ -44,6 +44,8 @@ pub(crate) enum Format {
 pub(crate) enum Command {
     /// Run the macOS window manager with the default hotkeys
     Run,
+    /// Print the JSON Schema for the iwm configuration
+    ConfigSchema,
     /// Add two numbers
     Add {
         /// First number

@@ -6,7 +6,7 @@
 mod args;
 
 use std::error::Error;
-use std::io;
+use std::io::{self, Write};
 
 use clap::{CommandFactory, Parser};
 
@@ -22,6 +22,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         Command::Run => iwm::hotkeys::run_with_snapshot_timing(cli.verbose > 0)?,
         #[cfg(not(target_os = "macos"))]
         Command::Run => return Err("iwm run requires macOS".into()),
+        Command::ConfigSchema => {
+            let mut stdout = io::stdout().lock();
+            serde_json::to_writer_pretty(&mut stdout, &iwm::config::schema())?;
+            writeln!(stdout)?;
+        }
         Command::Add { a, b } => {
             let sum = add(a, b);
             match cli.format {
