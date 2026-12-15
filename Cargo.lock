@@ -138,6 +138,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "iwm",
+ "serde",
  "serde_json",
  "workspace_checks",
 ]

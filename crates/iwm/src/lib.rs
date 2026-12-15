@@ -17,6 +17,8 @@ mod window;
 mod window_state;
 
 pub use crate::domain::Sum;
+#[cfg(target_os = "macos")]
+pub use crate::manager::snapshot;
 pub use crate::manager::{Layout, Manager, Workspace, WorkspaceId};
 pub use crate::service::add;
 pub use crate::window::Window;

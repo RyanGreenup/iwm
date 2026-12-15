@@ -22,11 +22,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         Command::Run => iwm::hotkeys::run_with_snapshot_timing(cli.verbose > 0)?,
         #[cfg(not(target_os = "macos"))]
         Command::Run => return Err("iwm run requires macOS".into()),
-        Command::ConfigSchema => {
-            let mut stdout = io::stdout().lock();
-            serde_json::to_writer_pretty(&mut stdout, &iwm::config::schema())?;
-            writeln!(stdout)?;
+        #[cfg(target_os = "macos")]
+        Command::Snapshot => {
+            let snapshot = iwm::snapshot(cli.verbose > 0).map_err(|error| error.to_string())?;
+            match cli.format {
+                Format::Text => writeln!(io::stdout().lock(), "{snapshot}")?,
+                Format::Json => print_json(&snapshot)?,
+            }
         }
+        #[cfg(not(target_os = "macos"))]
+        Command::Snapshot => return Err("iwm snapshot requires macOS".into()),
+        Command::ConfigDefault => print_json(&iwm::config::Config::default())?,
+        Command::ConfigSchema => print_json(&iwm::config::schema())?,
         Command::Add { a, b } => {
             let sum = add(a, b);
             match cli.format {
@@ -45,4 +52,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     Ok(())
+}
+
+fn print_json(value: &impl serde::Serialize) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    serde_json::to_writer_pretty(&mut stdout, value)?;
+    writeln!(stdout)
 }

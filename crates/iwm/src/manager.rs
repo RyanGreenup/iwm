@@ -157,11 +157,7 @@ impl Manager {
     /// If Accessibility access is denied, the last snapshot stays intact.
     #[cfg(target_os = "macos")]
     pub fn refresh(&mut self) -> Result<(), WindowError> {
-        let snapshot = if self.log_snapshot_timing {
-            timed_snapshot(std::io::stderr(), || self.desktop.snapshot())
-        } else {
-            self.desktop.snapshot()
-        }?;
+        let snapshot = capture_snapshot(&mut self.desktop, self.log_snapshot_timing)?;
         self.update(snapshot);
         Ok(())
     }
@@ -188,7 +184,10 @@ impl Manager {
         let (points, animation) = match command {
             ResizeLeft => (-Resize::FINE_STEP, None),
             ResizeRight => (Resize::FINE_STEP, None),
-            ResizeLeftLarge => (-Resize::large_step(frame.width), Some(self.resize_animation)),
+            ResizeLeftLarge => (
+                -Resize::large_step(frame.width),
+                Some(self.resize_animation),
+            ),
             ResizeRightLarge => (Resize::large_step(frame.width), Some(self.resize_animation)),
         };
         Some(Resize {
@@ -244,6 +243,24 @@ impl Manager {
     }
 }
 
+/// Read the desktop once without installing hotkeys or changing any windows.
+///
+/// # Errors
+/// Returns an error if this process lacks Accessibility permission.
+#[cfg(target_os = "macos")]
+pub fn snapshot(log_timing: bool) -> Result<Snapshot, WindowError> {
+    capture_snapshot(&mut Desktop::default(), log_timing)
+}
+
+#[cfg(target_os = "macos")]
+fn capture_snapshot(desktop: &mut Desktop, log_timing: bool) -> Result<Snapshot, WindowError> {
+    if log_timing {
+        timed_snapshot(std::io::stderr(), || desktop.snapshot())
+    } else {
+        desktop.snapshot()
+    }
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn timed_snapshot<E>(
     mut output: impl std::io::Write,
@@ -276,6 +293,31 @@ mod tests {
             focused: Some(focused),
             ..macos_desktop::Window::default()
         }
+    }
+
+    #[test]
+    fn snapshot_output_preserves_missing_data_and_escapes_window_titles() {
+        use macos_desktop::WindowCapabilities;
+
+        let mut focused = window(1, true);
+        focused.title = Some("first\nsecond".into());
+        focused.capabilities = WindowCapabilities::MOVE | WindowCapabilities::RESIZE;
+        let snapshot = Snapshot {
+            windows: vec![focused],
+            unavailable: vec![WindowId(2)],
+            ..Snapshot::default()
+        };
+
+        let text = snapshot.to_string();
+        assert!(text.contains(r#""first\nsecond""#));
+        assert!(text.contains("focused"));
+        assert!(text.contains("unavailable: 2"));
+
+        let json = serde_json::to_value(snapshot).unwrap();
+        assert_eq!(json["windows"][0]["title"], "first\nsecond");
+        assert_eq!(json["windows"][0]["frame"], serde_json::Value::Null);
+        assert_eq!(json["windows"][0]["capabilities"], "MOVE | RESIZE");
+        assert_eq!(json["unavailable"][0], 2);
     }
 
     #[test]

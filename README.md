@@ -6,6 +6,7 @@ Window Manager for Mac
 
 ```sh
 cargo run -- --help
+cargo run -- config-default > iwm.json
 cargo run -- config-schema > iwm.schema.json
 cargo run -- add 2 3
 cargo run -- add 2 3 --format json    # {"left":2,"right":3,"total":5}

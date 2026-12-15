@@ -16,7 +16,7 @@ use macos_desktop::{Action, Binding, KeyCode, Modifiers};
 
 use crate::hotkeys::{Command, Mode};
 
-#[derive(Clone, Copy, Debug, garde::Validate, schemars::JsonSchema)]
+#[derive(Clone, Copy, Debug, garde::Validate, schemars::JsonSchema, serde::Serialize)]
 pub struct Config<'a> {
     /// The first matching binding wins.
     #[garde(inner(custom(|binding, &()| check_binding(binding).map_err(garde::Error::new))))]

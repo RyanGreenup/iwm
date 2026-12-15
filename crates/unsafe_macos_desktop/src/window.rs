@@ -1,9 +1,10 @@
 //! Owned snapshots. No native handles cross the desktop boundary.
 
+use std::fmt;
 use std::path::PathBuf;
 
 /// Local identity for the lifetime of an observed Accessibility window, not a Quartz ID.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, serde::Serialize)]
 pub struct WindowId(pub u64);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -18,7 +19,7 @@ pub enum WindowAction {
 }
 
 /// Global points, measured from the top left of the primary display.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
 pub struct Rect {
     pub x: f64,
     pub y: f64,
@@ -46,7 +47,23 @@ bitflags::bitflags! {
     }
 }
 
-#[derive(Debug, PartialEq)]
+impl fmt::Display for WindowCapabilities {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_empty() {
+            f.write_str("NONE")
+        } else {
+            bitflags::parser::to_writer(self, f)
+        }
+    }
+}
+
+impl serde::Serialize for WindowCapabilities {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+#[derive(Debug, PartialEq, serde::Serialize)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "Independent AppKit flags, not a state machine"
@@ -67,7 +84,7 @@ pub struct Application {
 }
 
 /// Supplementary `WindowServer` data. Never use it to address an AX operation.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, serde::Serialize)]
 pub struct QuartzWindow {
     pub id: u32,
     pub pid: i32,
@@ -82,7 +99,7 @@ pub struct QuartzWindow {
     pub in_video_memory: bool,
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, PartialEq, serde::Serialize)]
 pub struct Window {
     pub id: WindowId,
     pub pid: i32,
@@ -108,12 +125,58 @@ pub struct Window {
     pub quartz: Option<QuartzWindow>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize)]
 pub struct Snapshot {
     pub applications: Vec<Application>,
     pub windows: Vec<Window>,
     /// Previously seen windows that could not be read, not confirmed closures.
     pub unavailable: Vec<WindowId>,
+}
+
+impl fmt::Display for Snapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Applications ({})", self.applications.len())?;
+        for app in &self.applications {
+            let name = app
+                .name
+                .as_deref()
+                .or(app.bundle_id.as_deref())
+                .unwrap_or("<unknown>");
+            write!(f, "\n  pid={} {name:?}", app.pid)?;
+            if app.active {
+                f.write_str(" active")?;
+            }
+            if app.hidden {
+                f.write_str(" hidden")?;
+            }
+        }
+        write!(f, "\nWindows ({})", self.windows.len())?;
+        for window in &self.windows {
+            write!(f, "\n  id={} pid={}", window.id.0, window.pid)?;
+            if let Some(title) = &window.title {
+                write!(f, " {title:?}")?;
+            }
+            if let Some(Rect {
+                x,
+                y,
+                width,
+                height,
+            }) = window.frame
+            {
+                write!(f, " {width}x{height} at ({x}, {y})")?;
+            }
+            if window.focused == Some(true) {
+                f.write_str(" focused")?;
+            }
+            if window.minimized == Some(true) {
+                f.write_str(" minimized")?;
+            }
+        }
+        for id in &self.unavailable {
+            write!(f, "\n  unavailable: {}", id.0)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]

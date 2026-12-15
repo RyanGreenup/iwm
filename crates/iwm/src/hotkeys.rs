@@ -8,14 +8,14 @@ use macos_desktop::{HotkeyTap, HotkeyTapError, KeyCode};
 #[cfg(target_os = "macos")]
 use crate::{Manager, config::Config};
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, schemars::JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, schemars::JsonSchema, serde::Serialize)]
 pub enum Mode {
     #[default]
     Normal,
     Resize,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, schemars::JsonSchema)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, schemars::JsonSchema, serde::Serialize)]
 pub enum Command {
     ResizeLeft,
     ResizeRight,

@@ -18,7 +18,7 @@ pub(crate) struct Cli {
     #[arg(short = 'C', long = "git-dir", global = true)]
     pub(crate) git_dir: bool,
 
-    /// Print snapshot timings to stderr while running the window manager
+    /// Print snapshot timings to stderr
     #[arg(short, long, action = ArgAction::Count, global = true)]
     pub(crate) verbose: u8,
 
@@ -44,6 +44,10 @@ pub(crate) enum Format {
 pub(crate) enum Command {
     /// Run the macOS window manager with the default hotkeys
     Run,
+    /// Print macOS applications and windows once. Use --format json for all fields.
+    Snapshot,
+    /// Print the default iwm configuration as JSON
+    ConfigDefault,
     /// Print the JSON Schema for the iwm configuration
     ConfigSchema,
     /// Add two numbers

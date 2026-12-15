@@ -30,12 +30,28 @@ bitflags::bitflags! {
     }
 }
 
+impl std::fmt::Display for Modifiers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.is_empty() {
+            f.write_str("NONE")
+        } else {
+            bitflags::parser::to_writer(self, f)
+        }
+    }
+}
+
+impl serde::Serialize for Modifiers {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
 /// What to do instead of delivering a matching key press.
 ///
 /// The tap handles mode changes and synthetic key presses locally.
 /// [`Action::Send`] forwards a command to the worker. In iwm, the worker
 /// takes a desktop snapshot before the manager chooses a window action.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, schemars::JsonSchema)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, schemars::JsonSchema, serde::Serialize)]
 pub enum Action<M, C> {
     SetMode(M),
     Send(C),
@@ -44,7 +60,7 @@ pub enum Action<M, C> {
 }
 
 /// An exact match on mode, modifiers and key after remapping.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, schemars::JsonSchema)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, schemars::JsonSchema, serde::Serialize)]
 pub struct Binding<M, C> {
     pub mode: M,
     pub modifiers: Modifiers,
