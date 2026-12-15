@@ -9,7 +9,9 @@
 
 mod domain;
 pub mod hotkeys;
+mod manager;
 mod service;
 
 pub use crate::domain::Sum;
+pub use crate::manager::{Layout, ManagedWindow, Manager, Workspace, WorkspaceId};
 pub use crate::service::add;

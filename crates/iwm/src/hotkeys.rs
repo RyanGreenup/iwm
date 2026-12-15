@@ -1,8 +1,6 @@
 //! Default keyboard shortcuts for the window manager.
 
-use std::os::unix::thread;
-
-use macos_desktop::{Action, Binding, HotkeyTapError, KeyCode, Modifiers};
+use macos_desktop::{Action, Binding, KeyCode, Modifiers};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Mode {
@@ -69,83 +67,27 @@ pub fn install_with_remaps(
     macos_desktop::HotkeyTap::install_with_remaps(BINDINGS, remaps, sender)
 }
 
-struct WorkspaceId {
-    id: String,
-}
-
-impl WorkspaceId {
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-}
-
-struct WindowId {
-    id: String
-}
-
-impl WindowId {
-    fn id(&self) -> &str {
-        &self.id
-    }
-}
-
-
-struct  Window {
-    id: WindowId,
-    title: String,
-    app: String,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-    floating: bool,
-    focused: bool,
-    active: bool,
-    contains_cursor: bool,
-    minimized: bool,
-    fullscreen: bool,
-
-    // hidden: bool,
-    // sticky: bool,
-    // pid: i32,
-    // workspace_id: Option<WorkspaceId>,
-    // These could be handy
-    // created_at: std::time::Instant,
-    // updated_at: std::time::Instant,
-    // last_focused: Option<std::time::Instant>,
-    // tags: Vec<Tag>,
-    // always_on_top: bool,
-
-}
-
-enum Layout {
-    Fibonacci,
-    // MasterStack,
-    // Floating,
-    // Tiling,
-    // Fullscreen,
-    // Stacked,
-}
-
-struct Workspace {
-    id: WorkspaceId,
-    windows: Vec<WindowId>,
-    focused: Option<WindowId>,
-    layout: Layout,
-}
-struct Manager {
-    // TODO: evaluate hashmap for this
-    workspaces: Vec<Workspace>,
-    active_workspace: usize,
-    focus_history: Vec<WindowId>,
-    layout: Layout,
-    master_ratio: f64,
-}
-
-fn run() -> Result<(), HotkeyTapError> {
-    let (sender, receiver) = mpsc::channel();
+/// Drive the default tap on this thread. The worker can own a desktop and a
+/// manager without blocking keyboard delivery during Accessibility requests.
+/// Returning from the worker stops the tap. Disabling the tap closes the channel.
+///
+/// # Errors
+/// Returns an installation error if macOS cannot start the tap.
+///
+/// # Panics
+/// Propagates a panic from the worker.
+#[cfg(target_os = "macos")]
+pub fn run<T: Send>(
+    worker: impl FnOnce(std::sync::mpsc::Receiver<macos_desktop::HotkeyEvent<Command>>) -> T + Send,
+) -> Result<T, macos_desktop::HotkeyTapError> {
+    let (sender, receiver) = std::sync::mpsc::channel();
     let tap = install(sender)?;
-    let worker = thread::spawn(move || {
-        let mut manager = Manager
-    })
+    Ok(std::thread::scope(|scope| {
+        let thread = scope.spawn(move || worker(receiver));
+        tap.run_while(|| !thread.is_finished());
+        drop(tap);
+        thread
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }))
 }
