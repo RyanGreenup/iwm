@@ -1,0 +1,10 @@
+# Analyse the workspace as macOS, so code behind `cfg(target_os = "macos")`
+# (crates/unsafe_macos_desktop and its objc2 dependencies) get LSP on a linux host.
+##
+# NOTE: This has to live here, not in crates/unsafe_macos_desktop as rust-analyzer
+# loads the whole cargo workspace with a single target, and a crate-level
+#  `rust-analyzer.toml` only accepts per-crate options such as `rename.*`.
+#
+# `cargo check --target aarch64-apple-darwin` only needs the `rustup` target (`just init`), not the macOS SDK.
+[cargo]
+target = "aarch64-apple-darwin"
